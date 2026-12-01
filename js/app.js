@@ -144,6 +144,12 @@ const flagBtn = id => {
 const optText = (q, id) => { const o = q.options.find(x => x.id === id); return o ? `${id}. ${o.text}` : '—'; };
 
 // ---------------------------------------------------------------- SETUP
+function seenByChapter() {
+  const m = {};
+  for (const id of store.seenIds()) { const c = quiz.chapterOf(id); m[c] = (m[c] || 0) + 1; }
+  return m;
+}
+
 function pondByChapter() {
   const m = {};
   for (const id of store.pondIds()) { const c = quiz.chapterOf(id); m[c] = (m[c] || 0) + 1; }
@@ -334,7 +340,7 @@ function flaggedCard() {
 }
 
 function startReview() {
-  store.setPrefs({ sel: chapters.filter(c => c.count > 0).map(c => c.n), mode: 'practice', onlyDue: true, onlyPond: false, smart: true, chrono: false });
+  store.setPrefs({ sel: chapters.filter(c => c.count > 0).map(c => c.n), mode: 'practice', onlyDue: true, onlySeen: false, onlyPond: false, smart: true, chrono: false });
   startSession();
 }
 
@@ -444,14 +450,16 @@ function viewSetup() {
   const sel = new Set((p.sel || avail.map(c => c.n)).filter(n => avail.some(c => c.n === n)));
   const pond = pondByChapter();
   const due = dueByChapter();
+  const seen = seenByChapter();
   const dueTotal = store.dueIds().length;
   const saveSel = () => { store.setPrefs({ sel: [...sel] }); render(); };
 
   const selCount = [...sel].reduce((s, n) => s + (chapters.find(c => c.n === n)?.count || 0), 0);
   const selPond = [...sel].reduce((s, n) => s + (pond[n] || 0), 0);
   const selDue = [...sel].reduce((s, n) => s + (due[n] || 0), 0);
+  const selSeen = [...sel].reduce((s, n) => s + (seen[n] || 0), 0);
   const exam = p.mode === 'exam';
-  const poolSize = exam ? selCount : p.onlyPond ? selPond : p.onlyDue ? selDue : selCount;
+  const poolSize = exam ? selCount : p.onlySeen ? selSeen : p.onlyPond ? selPond : p.onlyDue ? selDue : selCount;
   const examN = Math.min(p.examCount, selCount);
 
   const resume = S && h('div', { class: 'notice' },
@@ -520,11 +528,15 @@ function viewSetup() {
               h('span', { class: 'muted small' }, '(naar rato van het aantal vragen per hoofdstuk, zoals een echt examen alle stof raakt; de officiële verdeling is niet bekend, dit is een benadering)'))))
         : h('div', { style: 'margin-top:1rem' },
           h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: p.onlyPond, onchange: e => { store.setPrefs({ onlyPond: e.target.checked, ...(e.target.checked ? { onlyDue: false } : {}) }); render(); } }),
+            h('input', { type: 'checkbox', checked: p.onlySeen, onchange: e => { store.setPrefs({ onlySeen: e.target.checked, ...(e.target.checked ? { onlyPond: false, onlyDue: false } : {}) }); render(); } }),
+            h('span', { class: 't' }, 'Alleen vragen die ik al behandeld heb ', h('span', { class: 'muted small' }, '(alles wat je al eens beantwoord hebt, goed of fout)')),
+            h('span', { class: `badge${selSeen ? ' blue' : ''}` }, `${selSeen} behandeld`)),
+          h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: p.onlyPond, onchange: e => { store.setPrefs({ onlyPond: e.target.checked, ...(e.target.checked ? { onlyDue: false, onlySeen: false } : {}) }); render(); } }),
             h('span', { class: 't' }, 'Alleen eerder foute vragen oefenen'),
             h('span', { class: `badge${selPond ? ' red' : ''}` }, `${selPond} in foutenvijver`)),
           h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: p.onlyDue, onchange: e => { store.setPrefs({ onlyDue: e.target.checked, ...(e.target.checked ? { onlyPond: false } : {}) }); render(); } }),
+            h('input', { type: 'checkbox', checked: p.onlyDue, onchange: e => { store.setPrefs({ onlyDue: e.target.checked, ...(e.target.checked ? { onlyPond: false, onlySeen: false } : {}) }); render(); } }),
             h('span', { class: 't' }, 'Alleen vragen die nu herhaald moeten worden'),
             h('span', { class: `badge${selDue ? ' blue' : ''}` }, `${selDue} aan de beurt`)),
           h('label', { class: 'check' },
@@ -544,7 +556,7 @@ function viewSetup() {
       h('button', { class: 'primary', style: 'min-width:12rem', disabled: poolSize === 0, onclick: startSession },
         exam ? `Examen starten (${examN} vragen)` : `Oefenen starten (${poolSize} vragen)`),
       poolSize === 0 && h('span', { class: 'muted small' },
-        sel.size === 0 ? 'Kies minstens één onderdeel.' : p.onlyDue ? 'Niets te herhalen in deze selectie. Goed bezig! 🎉' : 'Geen vragen in deze selectie – de foutenvijver is leeg.')));
+        sel.size === 0 ? 'Kies minstens één onderdeel.' : p.onlySeen ? 'Je hebt in deze selectie nog geen vragen behandeld.' : p.onlyDue ? 'Niets te herhalen in deze selectie. Goed bezig! 🎉' : 'Geen vragen in deze selectie – de foutenvijver is leeg.')));
 }
 
 async function startSession() {
@@ -553,7 +565,8 @@ async function startSession() {
   try {
     await ensureTheory(nums);
     let pool = await quiz.loadChapters(nums);
-    if (p.mode === 'practice' && p.onlyPond) pool = pool.filter(q => store.isPond(q.id));
+    if (p.mode === 'practice' && p.onlySeen) { const sn = new Set(store.seenIds()); pool = pool.filter(q => sn.has(q.id)); }
+    else if (p.mode === 'practice' && p.onlyPond) pool = pool.filter(q => store.isPond(q.id));
     else if (p.mode === 'practice' && p.onlyDue) { const due = new Set(store.dueIds()); pool = pool.filter(q => due.has(q.id)); }
     if (!pool.length) { toast('Geen vragen in deze selectie.'); return; }
     const ids = p.mode === 'exam' ? quiz.examQuestions(pool, p.examCount, p.examSpread) : quiz.practiceOrder(pool, p.smart && !p.chrono, p.chrono);
@@ -762,7 +775,7 @@ function viewResult() {
   const back = h('button', { onclick: () => setView('setup') }, 'Terug naar start');
   const practiceWrong = () => {
     if (r.from) { startSectionPractice(r.from.ch, r.from.sec, r.from.back, true); return; }
-    store.setPrefs({ onlyPond: true, onlyDue: false, mode: 'practice' });
+    store.setPrefs({ onlyPond: true, onlyDue: false, onlySeen: false, mode: 'practice' });
     startSession();
   };
 
@@ -1024,7 +1037,7 @@ function viewStats() {
           h('div', { class: 'row between small muted' },
             h('span', {}, `Stevig ${st}/${c.count} · gezien ${s.seen}/${c.count} · laatst goed ${s.mastered} · alle pogingen ${s.ok}/${s.a} goed`),
             s.pond > 0 && h('button', { class: 'linklike small', onclick: () => {
-              store.setPrefs({ sel: [c.n], onlyPond: true, onlyDue: false, mode: 'practice' }); startSession();
+              store.setPrefs({ sel: [c.n], onlyPond: true, onlyDue: false, onlySeen: false, mode: 'practice' }); startSession();
             } }, `Oefen ${s.pond} foute`)));
       }),
       chapters.some(c => c.count === 0) && h('p', { class: 'muted small', style: 'margin:.8rem 0 0' },

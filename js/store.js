@@ -19,6 +19,7 @@ export const DEFAULT_PREFS = {
   darkFigs: true,    // figuren donker weergeven
   sel: null,         // geselecteerde hoofdstukken
   onlyPond: false,
+  onlySeen: false,   // alleen vragen die je al eens beantwoord hebt
   onlyDue: false,    // alleen vragen die nu herhaald moeten worden
   examSpread: true,  // examen gespreid over de gekozen onderdelen
   mode: 'practice',
@@ -85,6 +86,7 @@ export function recordAnswer(id, correct, mode, sid) {
   return r;
 }
 // Een record met a = 0 is een 'grafsteen': de vraag is teruggedraaid (zie undoExam) en telt als nooit gezien.
+export const seenIds = () => Object.keys(state.q).filter(id => state.q[id] && state.q[id].a > 0);
 export const record = id => (state.q[id] && state.q[id].a > 0 ? state.q[id] : null);
 export const hasLocalData = () => Object.keys(state.q).length > 0 || state.exams.length > 0 || Object.keys(state.rd).length > 0 || Object.keys(state.c).length > 0;
 /** Wist alleen de lokale kopie (bijv. bij uitloggen). Geen reset-tijdstempel, dus niets wordt elders gewist. */
