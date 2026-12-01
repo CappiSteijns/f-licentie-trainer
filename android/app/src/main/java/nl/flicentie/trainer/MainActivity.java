@@ -114,6 +114,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        web.clearCache(true);                  // bij elke start vers ophalen, zodat updates van de server meteen zichtbaar zijn (voortgang staat in localStorage en blijft)
         web.addJavascriptInterface(new Bridge(), "FlicApp");
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
