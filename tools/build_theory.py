@@ -13,7 +13,7 @@ from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parent.parent
 DPI = 110
-SKIP = re.compile(r'^(Opgave\s+\d+-\d+|Uitwerking van Opgave.*|Aanwijzingen|Opgaven)$')
+SKIP = re.compile(r'^(Opgave\s+\d+-\d+\.?|Uitwerking van Opgave.*|Aanwijzingen|Opgaven( met .*)?)$')
 
 
 def norm(s):
@@ -65,7 +65,7 @@ def numbered_located(pl, chap):
             ws = sorted(ws, key=lambda w: w['x0'])
             txt = ' '.join(w['text'] for w in ws)
             m = rx.match(txt.strip())
-            if not m or '....' in txt:
+            if not m or '....' in txt or m.group(2)[:1].islower():
                 continue
             num = tuple(int(x) for x in m.group(1).split('.'))
             if num <= last or num[1] > last[1] + 1:
@@ -78,7 +78,8 @@ def numbered_located(pl, chap):
     if len(out) < 5:
         return None
     # opgaven + uitwerkingen samenvoegen tot één afsluitend onderdeel (zoals bij H3)
-    i = next((k for k, e in enumerate(out) if e['lvl'] == 1 and e['title'] == 'Opgaven'), None)
+    out = [e for e in out if not re.match(r'^Opgave \d+-\d+', e['title'])]
+    i = max((k for k, e in enumerate(out) if e['lvl'] == 1 and e['title'] == 'Opgaven'), default=None)
     if i is not None:
         out = out[:i] + [{**out[i], 'title': 'Uitwerkingen van de opgaven'}]
     return out
@@ -89,6 +90,10 @@ def main(pdf):
     chap = int(re.search(r'HS(\d+)', pdf.name).group(1))
     pl = pdfplumber.open(pdf)
     located = numbered_located(pl, chap)
+    if located is not None:   # kopjes zonder nummers (H13, H14): de inhoudsopgave heeft dan veel meer onderdelen
+        toc_n = sum(1 for _, t in parse_toc(pl) if not SKIP.match(t) and not re.match(r'^(Opgave|Uitwerking van Opgave)', t))
+        if toc_n > len(located) + 8:
+            located = None
     n_pages = len(pl.pages)
     if located is None:
         rows = parse_toc(pl)
@@ -106,6 +111,7 @@ def main(pdf):
             if x == top_x:
                 continue          # hoofdstuktitel
             lvl = 1 if x < 130 else 2
+            t = re.sub(r'^\d+\.\d+\s+', '', t)
             entries.append({'lvl': lvl, 'title': t})
         # zoek elke titel in de tekst (monotoon vooruit)
         n_pages = len(pl.pages)
@@ -128,7 +134,7 @@ def main(pdf):
                 for y, line in page_lines[pi]:
                     if y < 40:
                         continue
-                    if norm(line) == key:
+                    if norm(line) == key or norm(re.sub(r'^\d+\.\d+(\.\d+)?\s+', '', line)) == key:
                         hit = (pi, y); break
                 if hit:
                     break
@@ -148,13 +154,15 @@ def main(pdf):
             e['title'] = f'{parent}: inleiding'
     secs = []
     for i, e in enumerate(located):
+        if SKIP.match(e['title']):
+            continue          # opgaven tussen de theorie: bepalen wel het einde van het vorige onderdeel, maar zijn zelf geen paragraaf
         nxt = located[i + 1] if i + 1 < len(located) else None
         end = (nxt['page0'] - (1 if nxt['y0'] < 80 else 0)) if nxt else n_pages - 1
-        secs.append({'id': f's{i + 1}', 'title': e['title'], 'lvl': e['lvl'], 'p0': e['page0'], 'p1': max(end, e['page0'])})
+        secs.append({'id': f's{len(secs) + 1}', 'title': e['title'], 'lvl': e['lvl'], 'p0': e['page0'], 'p1': max(end, e['page0'])})
     # onderdelen die direct op 'Uitwerkingen van de opgaven' volgen (Inleiding + uitwerkingen) weglaten uit de kopjes
     out_dir = ROOT / 'img' / 'theorie' / f'hs{chap}'
     out_dir.mkdir(parents=True, exist_ok=True)
-    used = sorted({p for s in secs for p in range(s['p0'], s['p1'] + 1)})
+    used = list(range(min(s['p0'] for s in secs), max(s['p1'] for s in secs) + 1))   # ook de pagina's met alleen opgaven (voor build_exercises)
     for pi in used:
         pg = pl.pages[pi]
         h, w = float(pg.height), float(pg.width)

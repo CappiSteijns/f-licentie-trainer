@@ -5,6 +5,10 @@ import * as account from './account.js';
 import * as theory from './theory.js';
 import * as tools from './tools.js';
 import * as drill from './drill.js';
+import * as progress from './progress.js';
+import * as study from './study.js';
+import { confetti } from './confetti.js';
+import * as ach from './achievements.js';
 import { CONTACT_EMAIL } from './config.js';
 
 const $app = document.getElementById('app');
@@ -68,6 +72,7 @@ let RESULT = null;          // laatste uitslag
 let timerInt = null;
 let T = null;               // geopende theorie: { chapter, secId, back }
 let FG = null;              // formule-spel
+let X = null;               // cursusopgave: { ex, ch, picked }
 let K = null;               // flashcardronde: { chapter, queue, idx, flip, knew, missed }
 
 const chapterTitle = n => (chapters.find(c => c.n === n) || {}).title || '';
@@ -81,20 +86,21 @@ function setView(v) {
 }
 
 function renderNav() {
-  const items = [['setup', 'Oefenen'], ...(chapters.some(c => c.theory) ? [['learn', 'Leren']] : []), ['stats', 'Voortgang'], ['account', account.enabled() && account.loggedIn() ? 'Account ✓' : 'Account'], ['sync', 'Meer']];
-  const active = (view === 'session' || view === 'result') ? 'setup' : (view === 'privacy' || view === 'recovery') ? 'account' : (view === 'theory' || view === 'cards' || view === 'fgame') ? 'learn' : view;
+  const items = [['setup', 'Oefenen'], ...(chapters.some(c => c.theory) ? [['learn', 'Leren']] : []), ['stats', 'Voortgang'], ['ach', '🏆'], ['account', account.enabled() && account.loggedIn() ? 'Account ✓' : 'Account'], ['sync', 'Meer']];
+  const active = (view === 'session' || view === 'result') ? 'setup' : view === 'review' ? 'stats' : (view === 'privacy' || view === 'recovery') ? 'account' : (view === 'exercise') ? 'setup' : view === 'stel'? 'learn' : (view === 'theory' || view === 'cards' || view === 'fgame') ? 'learn' : view;
   $nav.replaceChildren(...items.map(([k, label]) =>
-    h('button', { 'aria-current': active === k ? 'page' : null, onclick: () => setView(k === 'setup' && S ? 'session' : k) }, label)));
+    h('button', { 'aria-current': active === k ? 'page' : null, ...(k === 'ach' ? { 'aria-label': 'Prestaties', title: 'Prestaties' } : {}), onclick: () => setView(k === 'setup' && S && view !== 'setup' ? 'session' : k) }, label)));
 }
 
 function render() {
   applyPrefs();
   tools.setToolsVisible(view === 'session' || view === 'fgame');
-  tools.setInkKey([view, S && S.idx, FG && FG.n, FG && FG.stage, K && K.idx, T && T.secId].join('|'));
+  tools.setInkKey([view, S && S.idx, FG && FG.n, FG && FG.stage, K && K.idx, T && T.secId, X && X.ex.id, X && X.picked].join('|'));
   renderNav();
-  const fn = { setup: viewSetup, session: viewSession, result: viewResult, stats: viewStats, learn: viewLearn, theory: viewTheory, cards: viewCards, fgame: viewFGame, sync: viewSync, account: viewAccount, privacy: viewPrivacy, recovery: viewRecovery }[view];
+  const fn = { review: viewReview, ach: viewAch, setup: viewSetup, session: viewSession, result: viewResult, stats: viewStats, learn: viewLearn, theory: viewTheory, cards: viewCards, exercise: viewExercise, stel: viewStel, fgame: viewFGame, sync: viewSync, account: viewAccount, privacy: viewPrivacy, recovery: viewRecovery }[view];
   $app.replaceChildren(fn());
   $app.focus({ preventScroll: true });
+  scheduleAch();
 }
 
 // ---------------------------------------------------------------- kleine bouwstenen
@@ -126,13 +132,61 @@ function explanation(q, open) {
     h('div', { class: 'expl-body' }, paras, (q.sImages || []).length ? [btn, imgs] : null));
 }
 
+/** Herkomst van een vraag: alle vragen in oefenen, herhalen en foutenvijver komen uit de examens-pdf's. */
+const originLine = q => h('div', { class: 'origin small muted' }, h('span', { class: 'badge', title: 'Deze vraag komt uit de examenvragen-pdf (vragenbank), niet uit de theorie-pdf.' }, '📝 Examenvraag'), q.source ? ` ${q.source}` : '', ' ', flagBtn(q.id));
+/** Markeer-knop (🔖): zet de vraag in de lijst 'Gemarkeerde vragen' onder Oefenen. Sneltoets: M. */
+const flagBtn = id => {
+  const on = store.isFlagged(id);
+  return h('button', { class: 'flag' + (on ? ' on' : ''), 'aria-pressed': on ? 'true' : 'false', title: on ? 'Markering weghalen (M)' : 'Markeer deze vraag om hem later terug te vinden (M)',
+    onclick: () => { const now = store.toggleFlag(id); toast(now ? 'Vraag gemarkeerd. Je vindt hem onder Oefenen → Gemarkeerde vragen.' : 'Markering weggehaald.'); render(); } }, on ? '🔖 Gemarkeerd' : '🔖 Markeren');
+};
+
 const optText = (q, id) => { const o = q.options.find(x => x.id === id); return o ? `${id}. ${o.text}` : '—'; };
 
 // ---------------------------------------------------------------- SETUP
+function seenByChapter() {
+  const m = {};
+  for (const id of store.seenIds()) { const c = quiz.chapterOf(id); m[c] = (m[c] || 0) + 1; }
+  return m;
+}
+
 function pondByChapter() {
   const m = {};
   for (const id of store.pondIds()) { const c = quiz.chapterOf(id); m[c] = (m[c] || 0) + 1; }
   return m;
+}
+
+// ---- status van een vraag in het slimme herhaalschema ---------------------------
+const STEVIG = 3;
+function inTijd(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return 'nu';
+  if (m < 60) return `${m} min`;
+  const u = Math.round(m / 60);
+  if (u < 36) return `${u} uur`;
+  const d = Math.round(ms / 86400000);
+  return `${d} ${d === 1 ? 'dag' : 'dagen'}`;
+}
+function tijdTot(r) { const left = store.dueAt(r) - Date.now(); return left <= 0 ? 'nu' : `over ${inTijd(left)}`; }
+function volgende(r) {
+  const left = store.dueAt(r) - Date.now();
+  return left <= 0 ? 'nu aan de beurt' : `aan de beurt over ${inTijd(left)}`;
+}
+function vraagStatus(id) {
+  const r = store.record(id);
+  if (!r) return `Nieuw · ${STEVIG}× goed op de herhaalmomenten (over meerdere dagen) maakt hem stevig`;
+  const b = store.boxOf(r);
+  if (b >= STEVIG) return `💪 Stevig (box ${b} van 5) · ${volgende(r)}`;
+  const nog = STEVIG - b;
+  return `Box ${b} · nog ${nog}× goed bij herhaling voor stevig · ${volgende(r)}`;
+}
+function statusAfter(id, was, ok) {
+  const r = store.record(id);
+  if (!r) return '';
+  const b = store.boxOf(r);
+  if (!ok) return 'Terug naar box 0: over 10 minuten weer aan de beurt. Je opnieuw goed antwoorden laat hem weer oplopen.';
+  if (b > was.box) return b >= STEVIG && was.box < STEVIG ? `💪 Box ${was.box} → ${b}: deze vraag is nu stevig! Volgende herhaling ${tijdTot(r)}.` : `Box ${was.box} → ${b}${b >= STEVIG ? ' · stevig 💪' : ` (nog ${STEVIG - b}× goed voor stevig)`}. Volgende herhaling ${tijdTot(r)}.`;
+  return `Dit antwoord telde niet als stap omdat de vraag nog niet aan de beurt was (box ${b}, ${volgende(r)}).`;
 }
 
 function dueByChapter() {
@@ -142,26 +196,57 @@ function dueByChapter() {
 }
 
 // ---- een specifieke vraag opzoeken en oefenen
-const FIND = { q: '', ready: false, loading: false };
+const FIND = { q: '', ch: 0, type: 'all', ready: false, loading: false };
 const flat = x => String(x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const toks = s => flat(s).replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+/** Alle woorden aanwezig: score 1. Anders mag ook een deel (minstens 90% van minstens 5 woorden) – dan staan de beste eerst. */
+function wordScore(hay, words) {
+  if (!words.length) return 0;
+  const h = ' ' + hay.replace(/[^a-z0-9]+/g, ' ') + ' ';
+  const n = words.filter(w => h.includes(w.length > 3 ? w : ' ' + w + ' ')).length;
+  return n === words.length ? 1 : (words.length >= 5 && n / words.length >= 0.9 ? n / words.length : 0);
+}
+const bestOnly = (list, score) => { const s = list.map(x => [x, score(x)]).filter(p => p[1] > 0); if (s.some(p => p[1] === 1)) return s.filter(p => p[1] === 1).map(p => p[0]); return s.sort((x, y) => y[1] - x[1]).map(p => p[0]); };
 /** 'hs3-45', '3-45', 'h3 45' = één vraag; een los getal = dat nummer in elk hoofdstuk; anders alle woorden in vraag, antwoorden en bron ("mei 2011"). */
 function findQuestions(text) {
   const t = flat(text).trim(); if (!t) return [];
+  if (/opgave\s*\d+\s*[-.:]\s*\d+/.test(t) || /^\d+\.\d+\.\d+\b/.test(t)) return [];   // dat is een nummer uit de theorie-pdf, geen examenvraag
   const all = chapters.filter(c => c.count > 0).flatMap(c => quiz.cachedChapter(c.n));
   let m = t.match(/^(?:hs|h|hoofdstuk)\s*(\d+)\s*(?:[-.:\/#]|vraag|v|nr\.?)?\s*(\d+)$/) || t.match(/^(\d+)\s*(?:[-.:\/#]|vraag|v|nr\.?)\s*(\d+)$/);
   if (m) return all.filter(q => q.chapter === +m[1] && q.number === +m[2]);
   if (/^\d{1,3}$/.test(t)) return all.filter(q => q.number === +t);
   const inSource = all.filter(q => flat(q.source).includes(t));   // "mei 2011" = die examendatum, niet 'mei' en '2011' los
   if (inSource.length) return inSource;
-  const words = t.split(/\s+/);
-  return all.filter(q => { const hay = flat([q.question, ...q.options.map(o => o.text), q.source].join(' ')); return words.every(w => hay.includes(w)); });
+  const words = toks(t);
+  return bestOnly(all, q => wordScore(flat([q.question, ...q.options.map(o => o.text), q.source, q.explanation].join(' ')), words));
+}
+/** Cursusopgaven uit de theorie-pdf's (H4–H6): op nummer ("opgave 6-8", "6.12.8") of op tekst. Geeft [{e, ch}]. */
+function findExercises(text) {
+  const t = flat(text).trim(); if (!t) return [];
+  const all = chapters.filter(c => c.theory).flatMap(c => { const th = theory.getTheory(c.n); return th ? (th.exercises || []).map(e => ({ e, ch: c.n })) : []; });
+  const m = t.match(/opgave\s*(\d+)\s*[-.:]\s*(\d+)/) || t.match(/^(\d+)\.\d+\.(\d+)\b/) || t.match(/^o(\d+)-(\d+)$/);
+  if (m) return all.filter(x => x.ch === +m[1] && x.e.n === +m[2]);
+  const words = toks(t.replace(/^\d+\.\d+\.\d+\s*/, '').replace(/^opgave\s*\d+\s*[-.]\s*\d+\s*/, ''));
+  return bestOnly(all, x => wordScore(flat([x.e.q, ...x.e.options.map(o => o.text), x.e.explain].join(' ')), words));
+}
+function startExercise(x) { X = { ex: x.e, ch: x.ch, picked: null }; setView('exercise'); }
+/** Zoekt in de flashcards van de theorie (vraag en antwoord). Geeft [{c, ch}] terug. */
+function findCards(text) {
+  const t = flat(text).trim(); if (!t || /^[\d\s\-.:\/#]+$/.test(t) || /^(?:hs|h|hoofdstuk)\s*\d+\s*[-.:\/#]?\s*\d*$/.test(t)) return [];
+  const words = toks(t);
+  return bestOnly(chapters.filter(c => c.theory).flatMap(c => { const th = theory.getTheory(c.n); return th ? (th.cards || []).map(cd => ({ c: cd, ch: c.n })) : []; }),
+    x => wordScore(flat(x.c.q + ' ' + x.c.a), words));
+}
+function startFoundCards(list) {
+  K = { chapter: list[0].ch, queue: list.map(x => Object.assign({}, x.c, { _ch: x.ch })), idx: 0, flip: false, knew: 0, missed: 0, retried: new Set(), found: true };
+  setView('cards');
 }
 async function startIds(ids) {
   const p = store.getPrefs();
   try {
     const nums = [...new Set(ids.map(quiz.chapterOf))].sort((a, b) => a - b);
     await ensureTheory(nums); await quiz.loadChapters(nums);
-    S = { mode: 'practice', ids, idx: 0, answers: {}, start: Date.now(), dur: p.examMinutes * 60000, chapters: nums };
+    S = { mode: 'practice', sid: store.uid(), ids, idx: 0, answers: {}, start: Date.now(), dur: p.examMinutes * 60000, chapters: nums };
     saveSession(); setView('session');
   } catch (e) { toast('Laden mislukt: ' + e.message); }
 }
@@ -169,38 +254,194 @@ function findCard() {
   const box = h('div', { class: 'find-res', 'aria-live': 'polite' });
   const draw = () => {
     const q = FIND.q.trim();
-    if (!q) { box.replaceChildren(h('p', { class: 'muted small' }, 'Typ een nummer (bijvoorbeeld 3-45), een stukje van de vraag of een examen (bijvoorbeeld mei 2011).')); return; }
+    if (!q && !FIND.ch) { box.replaceChildren(h('p', { class: 'muted small' }, 'Typ een nummer (bijvoorbeeld 3-45), een stukje van de vraag of een examen (bijvoorbeeld mei 2011). Ook cursusopgaven (bijvoorbeeld opgave 6-8) en theoriekaarten worden doorzocht.')); return; }
     if (!FIND.ready) { box.replaceChildren(h('p', { class: 'muted small' }, 'Vragen laden…')); return; }
-    const res = findQuestions(q);
-    if (!res.length) { box.replaceChildren(h('p', { class: 'muted' }, 'Geen vraag gevonden. Probeer een ander woord of een nummer als 3-45.')); return; }
-    const shown = res.slice(0, 40);
+    const brow = !q && FIND.ch;   // geen zoekterm maar wel een hoofdstuk: toon alles van dat hoofdstuk
+    const thC = FIND.ch ? theory.getTheory(FIND.ch) : null;
+    let res = brow ? (quiz.cachedChapter(FIND.ch) || []).slice().sort((a, b) => a.number - b.number) : findQuestions(q);
+    let cards = brow ? (thC ? (thC.cards || []).map(c => ({ c, ch: FIND.ch })) : []) : findCards(q);
+    let exs = brow ? (thC ? (thC.exercises || []).map(e => ({ e, ch: FIND.ch })) : []) : findExercises(q);
+    if (FIND.ch) { res = res.filter(x => x.chapter === FIND.ch); cards = cards.filter(x => x.ch === FIND.ch); exs = exs.filter(x => x.ch === FIND.ch); }
+    if (FIND.type !== 'all') { if (FIND.type !== 'exam') res = []; if (FIND.type !== 'opg') exs = []; if (FIND.type !== 'card') cards = []; }
+    if (!res.length && !cards.length && !exs.length) { box.replaceChildren(h('p', { class: 'muted' }, 'Niets gevonden. Probeer een ander woord of een nummer als 3-45.')); return; }
+    const cap = FIND.ch ? 1000 : 40, shown = res.slice(0, cap), cshown = cards.slice(0, FIND.ch ? 1000 : 20);
+    const cardRows = cards.length ? [
+      h('div', { class: 'row between', style: 'margin-top:.8rem' }, h('b', {}, `📖 ${cards.length} ${cards.length === 1 ? 'theoriekaart' : 'theoriekaarten'} gevonden (uit de theorie, niet uit het examen)`),
+        cards.length > 1 && h('button', { class: 'ghost small', onclick: () => startFoundCards(cards.slice(0, 100)) }, `Oefen alle ${Math.min(cards.length, 100)}`)),
+      ...cshown.map(x => {
+        const th = theory.getTheory(x.ch), sec = th.sections.find(s => s.id === x.c.sec);
+        return h('div', { class: 'find-row' },
+          h('div', { class: 'find-t' }, h('b', {}, `H${x.ch} · theoriekaart`), ' ', sec && h('span', { class: 'badge' }, sec.title),
+            h('div', { class: 'small' }, x.c.q)),
+          h('button', { class: 'primary small', onclick: () => startFoundCards([x]) }, 'Oefen'));
+      }),
+      cards.length > cshown.length && h('p', { class: 'muted small' }, `De eerste ${cshown.length} staan hierboven. Maak je zoekopdracht specifieker.`)] : [];
+    const exRows = exs.length ? [
+      h('div', { class: 'row between', style: 'margin-top:.8rem' }, h('b', {}, `📚 ${exs.length} ${exs.length === 1 ? 'cursusopgave' : 'cursusopgaven'} gevonden (uit de theorie-pdf, niet uit het examen)`)),
+      ...exs.slice(0, FIND.ch ? 1000 : 20).map(x => h('div', { class: 'find-row' },
+        h('div', { class: 'find-t' }, h('b', {}, `H${x.ch} · cursusopgave ${x.ch}-${x.e.n}`),
+          h('div', { class: 'small' }, x.e.q.length > 140 ? x.e.q.slice(0, 140) + '…' : x.e.q)),
+        h('button', { class: 'primary small', onclick: () => startExercise(x) }, 'Oefen')))] : [];
     box.replaceChildren(...[
-      h('div', { class: 'row between' }, h('b', {}, `${res.length} ${res.length === 1 ? 'vraag' : 'vragen'} gevonden`),
+      ...(res.length ? [
+      h('div', { class: 'row between' }, h('b', {}, `📝 ${res.length} ${res.length === 1 ? 'examenvraag' : 'examenvragen'} gevonden`),
         res.length > 1 && h('button', { class: 'ghost small', onclick: () => startIds(quiz.practiceOrder(res, false).map(x => x.id).slice(0, 200)) }, `Oefen alle ${Math.min(res.length, 200)}`)),
       ...shown.map(x => {
         const r = store.record(x.id);
         const st = !r ? h('span', { class: 'badge' }, 'nieuw') : r.l ? h('span', { class: 'badge green' }, 'laatst goed') : h('span', { class: 'badge red' }, 'laatst fout');
         return h('div', { class: 'find-row' },
-          h('div', { class: 'find-t' }, h('b', {}, `H${x.chapter} · vraag ${x.number}`), ' ', st,
+          h('div', { class: 'find-t' }, h('b', {}, `H${x.chapter} · examenvraag ${x.number}`), ' ', st, store.isFlagged(x.id) && h('span', { class: 'badge', title: 'Gemarkeerd' }, '🔖'),
             h('div', { class: 'small' }, x.question.length > 140 ? x.question.slice(0, 140) + '…' : x.question),
             x.source && h('div', { class: 'small muted' }, x.source)),
           h('button', { class: 'primary small', onclick: () => startIds([x.id]) }, 'Oefen'));
       }),
-      res.length > shown.length && h('p', { class: 'muted small' }, `De eerste ${shown.length} staan hierboven. Maak je zoekopdracht specifieker, of oefen ze allemaal.`)].filter(Boolean));
+      res.length > shown.length && h('p', { class: 'muted small' }, `De eerste ${shown.length} staan hierboven. Maak je zoekopdracht specifieker, of oefen ze allemaal.`)] : []),
+      ...exRows, ...cardRows].filter(Boolean));
   };
   const input = h('input', { type: 'search', class: 'find-in', placeholder: 'Zoek op nummer, tekst of examen…', 'aria-label': 'Zoek een vraag', value: FIND.q, autocomplete: 'off',
     oninput: e => { FIND.q = e.target.value; draw(); } });
+  const avail = chapters.filter(c => c.count > 0 || c.theory);
+  const chSel = h('select', { 'aria-label': 'Hoofdstuk', onchange: e => { FIND.ch = +e.target.value; draw(); } },
+    h('option', { value: 0 }, 'Alle hoofdstukken'), avail.map(c => h('option', { value: c.n, selected: FIND.ch === c.n }, `Hoofdstuk ${c.n}`)));
+  const tySel = h('select', { 'aria-label': 'Soort', onchange: e => { FIND.type = e.target.value; draw(); } },
+    [['all', 'Alles'], ['exam', '📝 Examenvragen'], ['opg', '📚 Cursusopgaven'], ['card', '📖 Theoriekaarten']].map(([v, t]) => h('option', { value: v, selected: FIND.type === v }, t)));
+  const filters = h('div', { class: 'row', style: 'margin:.5rem 0;gap:.5rem;flex-wrap:wrap' }, chSel, tySel,
+    h('span', { class: 'muted small' }, 'Kies een hoofdstuk zonder zoekterm voor de volledige lijst; typ erbij om daarin te zoeken.'));
   if (!FIND.ready && !FIND.loading) {
     FIND.loading = true;
-    quiz.loadChapters(chapters.filter(c => c.count > 0).map(c => c.n)).then(() => { FIND.ready = true; FIND.loading = false; draw(); }).catch(() => { FIND.loading = false; });
+    Promise.all([quiz.loadChapters(chapters.filter(c => c.count > 0).map(c => c.n)), ensureTheory(chapters.filter(c => c.theory).map(c => c.n))]).then(() => { FIND.ready = true; FIND.loading = false; draw(); }).catch(() => { FIND.loading = false; });
   }
   draw();
-  return h('details', { class: 'card find', open: !!FIND.q.trim() }, h('summary', {}, h('b', {}, '🔎 Een specifieke vraag oefenen')), h('div', { style: 'margin-top:.7rem' }, input, box));
+  return h('details', { class: 'card find', open: !!(FIND.q.trim() || FIND.ch) }, h('summary', {}, h('b', {}, '🔎 Een specifieke vraag oefenen of alles bekijken')), h('div', { style: 'margin-top:.7rem' }, input, filters, box));
+}
+
+// ---- gemarkeerde vragen
+const FLAGS = { loaded: false, loading: false };
+function flaggedCard() {
+  const ids = store.flaggedIds();
+  if (!ids.length) return null;
+  const need = [...new Set(ids.map(quiz.chapterOf))];
+  if (!need.every(n => quiz.cachedChapter(n).length) && !FLAGS.loading) {
+    FLAGS.loading = true;
+    quiz.loadChapters(need).then(() => { FLAGS.loading = false; render(); }).catch(() => { FLAGS.loading = false; });
+  }
+  const qs = ids.map(id => quiz.QMAP.get(id)).filter(Boolean);
+  return h('details', { class: 'card find flagged', open: ids.length <= 12 },
+    h('summary', {}, h('b', {}, `🔖 Gemarkeerde vragen (${ids.length})`)),
+    h('div', { style: 'margin-top:.7rem' },
+      qs.length < ids.length ? h('p', { class: 'muted small' }, 'Vragen laden…') : null,
+      qs.length > 1 && h('div', { class: 'row', style: 'margin-bottom:.5rem' }, h('button', { class: 'primary small', onclick: () => startIds(qs.map(q => q.id)) }, `Oefen alle ${qs.length}`)),
+      qs.map(q => h('div', { class: 'find-row' },
+        h('div', { class: 'find-t' }, h('b', {}, `H${q.chapter} · examenvraag ${q.number}`),
+          h('div', { class: 'small' }, q.question.length > 140 ? q.question.slice(0, 140) + '…' : q.question)),
+        h('div', { class: 'row', style: 'gap:.4rem' },
+          h('button', { class: 'primary small', onclick: () => startIds([q.id]) }, 'Oefen'),
+          h('button', { class: 'ghost small', title: 'Markering weghalen', onclick: () => { store.toggleFlag(q.id); render(); } }, '✕'))))));
 }
 
 function startReview() {
-  store.setPrefs({ sel: chapters.filter(c => c.count > 0).map(c => c.n), mode: 'practice', onlyDue: true, onlyPond: false, smart: true });
+  store.setPrefs({ sel: chapters.filter(c => c.count > 0).map(c => c.n), mode: 'practice', onlyDue: true, onlySeen: false, onlyPond: false, smart: true, chrono: false });
   startSession();
+}
+
+// ---------------------------------------------------------------- stellingen oefenen
+// Vragen als "Stelling 1 … Stelling 2 … Wat is juist?" (en "alleen schakeling 1 / beide / geen") worden hier
+// teruggebracht tot losse beweringen (knop in Leren, per hoofdstuk) die je elk als juist of onjuist beoordeelt (data/stellingen.json).
+let STELDATA = null;        // id -> { kind, pre, items: [{ t, ok }] }
+let ST = null;              // { ch, ids, idx, marks, done, ok, sid, was }
+function loadStel() {
+  if (STELDATA) return Promise.resolve(STELDATA);
+  return fetch('data/stellingen.json', { cache: 'no-cache' }).then(r => (r.ok ? r.json() : {})).catch(() => ({})).then(d => (STELDATA = d));
+}
+const stelByChapter = () => {
+  const m = {};
+  for (const id of Object.keys(STELDATA || {})) { const c = quiz.chapterOf(id) ?? +id.replace('hs', '').split('-')[0]; (m[c] = m[c] || []).push(id); }
+  return m;
+};
+async function startStel(ch, only) {
+  const all = stelByChapter()[ch] || [];
+  const ids = quiz.shuffle(only || all);
+  try { await quiz.loadChapter(ch); await ensureTheory([ch]); } catch (e) { toast('Laden mislukt: ' + e.message); return; }
+  ST = { ch, ids, idx: 0, marks: {}, done: {}, ok: {}, was: {}, sid: store.uid(), total: all.length };
+  setView('stel');
+}
+function stelBtn(n) {
+  if (!STELDATA) { loadStel().then(() => view === 'learn' && render()); return null; }
+  const ids = stelByChapter()[n] || [];
+  if (!ids.length) return null;
+  const rec = store.allRecords(), steady = ids.filter(i => rec[i] && rec[i].a > 0 && store.boxOf(rec[i]) >= STEVIG).length;
+  return h('button', { title: `Stellingen en beweringen uit dit hoofdstuk, elk afzonderlijk beoordelen (${steady}/${ids.length} stevig)`, onclick: () => startStel(n) }, `🧩 Stellingen (${ids.length})`);
+}
+const wnorm = w => w.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+function diffMarks(text, other) {
+  const set = new Set(other.split(/\s+/).map(wnorm).filter(Boolean));
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length < 3 || words.filter(w => set.has(wnorm(w))).length / words.length < 0.4) return text;   // te verschillend: niets markeren
+  const out = [];
+  words.forEach((w, i) => { out.push(set.has(wnorm(w)) ? w : h('mark', {}, w), i < words.length - 1 ? ' ' : ''); });
+  return out;
+}
+function viewStel() {
+  if (!ST) return viewLearn();
+  if (ST.idx >= ST.ids.length) {
+    const good = ST.ids.filter(i => ST.ok[i]), bad = ST.ids.filter(i => ST.done[i] && !ST.ok[i]);
+    return h('div', {},
+      h('h1', {}, `Stellingen H${ST.ch}: klaar`),
+      h('div', { class: 'card' },
+        h('p', { class: 'stem' }, `${good.length} van ${ST.ids.length} vragen helemaal goed.`),
+        bad.length ? h('p', { class: 'muted' }, `${bad.length} ${bad.length === 1 ? 'vraag had' : 'vragen hadden'} minstens één verkeerde beoordeling. Die zitten nu in de foutenvijver en komen terug in de herhaling.`) : h('p', {}, 'Alles goed! 🎉'),
+        h('div', { class: 'actions' },
+          bad.length > 0 && h('button', { class: 'primary', onclick: () => startStel(ST.ch, bad) }, `Foute vragen opnieuw (${bad.length})`),
+          h('button', { onclick: () => startStel(ST.ch) }, 'Alles opnieuw'),
+          h('button', { class: 'ghost', onclick: () => { ST = null; setView('learn'); } }, 'Terug naar Leren'))));
+  }
+  const id = ST.ids[ST.idx], q = quiz.QMAP.get(id), d = STELDATA[id];
+  if (!q || !d) { ST.idx++; return viewStel(); }
+  const m = ST.marks[id] = ST.marks[id] || [null, null], done = !!ST.done[id], fig = d.kind === 'fig';
+  const [yes, no] = fig ? ['Ja', 'Nee'] : ['Juist', 'Onjuist'];
+  const ready = m[0] !== null && m[1] !== null;
+  const setMark = (k, v) => { if (done) return; m[k] = v; render(); };
+  const check = () => {
+    const ok = d.items.every((it, k) => m[k] === it.ok);
+    const r0 = store.record(id); ST.was[id] = { box: r0 ? store.boxOf(r0) : 0, pond: store.isPond(id) };
+    ST.done[id] = true; ST.ok[id] = ok;
+    store.recordAnswer(id, ok, 'practice', ST.sid);
+    render();
+  };
+  const next = h('button', { class: 'primary', onclick: () => { ST.idx++; render(); window.scrollTo(0, 0); } }, ST.idx === ST.ids.length - 1 ? 'Afronden' : 'Volgende vraag →');
+  if (done) queueMicrotask(() => next.focus({ preventScroll: true }));
+  const rows = d.items.map((it, k) => {
+    const mk = m[k], right = done && mk === it.ok;
+    const btn = (v, label) => h('button', { class: 'jnbtn' + (mk === v ? ' on' : '') + (done ? (v === it.ok ? ' right' : (mk === v ? ' wrong' : ' dim')) : ''), disabled: done, onclick: () => setMark(k, v) }, label);
+    const other = d.items[1 - k].t;
+    return h('div', { class: 'stelitem' + (done ? (right ? ' ok' : ' no') : '') },
+      h('div', { class: 'stelnum' }, fig ? '' : `Stelling ${k + 1}`),
+      h('p', { class: 'steltxt' }, done && !fig ? diffMarks(it.t, other) : it.t),
+      h('div', { class: 'jn' }, btn(true, yes), btn(false, no)),
+      done && h('p', { class: 'muted small stelres' }, right ? '✅ ' : '❌ ', fig ? (it.ok ? 'Hier klopt dit.' : 'Hier klopt dit niet.') : (it.ok ? 'Deze stelling is juist.' : 'Deze stelling is onjuist.')));
+  });
+  const opt = q.options.find(o => o.id === q.answer);
+  const allOk = ST.ok[id];
+  return h('div', {},
+    h('div', { class: 'qhead' },
+      h('span', { class: 'qmeta' }, `Stellingen H${ST.ch} · vraag ${ST.idx + 1} van ${ST.ids.length} · opgave ${q.chapter}-${q.number}`),
+      h('button', { class: 'ghost small', onclick: () => { ST = null; setView('learn'); } }, 'Stoppen')),
+    h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': ST.ids.length, 'aria-valuenow': ST.idx + (done ? 1 : 0) },
+      h('i', { style: `width:${pct(ST.idx + (done ? 1 : 0), ST.ids.length)}%` })),
+    h('div', { class: 'card stel', style: 'margin-top:1rem' },
+      !done && h('p', { class: 'muted small qstatus' }, vraagStatus(id)),
+      d.pre && h('p', { class: 'stem' }, d.pre),
+      fig && figures(q),
+      h('p', { class: 'muted small' }, fig ? 'Voor welke van de twee geldt dit? Beoordeel elke optie apart.' : 'Beoordeel elke stelling apart.'),
+      rows,
+      done && h('div', { class: 'banner ' + (allOk ? 'ok' : 'no'), role: 'status' },
+        allOk ? '✅ Beide goed!' : '❌ Niet helemaal goed.', ` In de echte vraag is dat antwoord ${q.answer}: ${opt ? opt.text.replace(/[.;:]+$/, '') : ''}.`,
+        !allOk ? ' Toegevoegd aan de foutenvijver.' : (ST.was[id] && ST.was[id].pond ? ' Uit de foutenvijver gehaald 🎉' : '')),
+      done && ST.was[id] && h('p', { class: 'muted small qstatus' }, statusAfter(id, ST.was[id], allOk)),
+      done && explanation(q, !allOk),
+      done && theoryLinks(q, !allOk),
+      original(q),
+      h('div', { class: 'actions' }, done ? next : h('button', { class: 'primary', disabled: !ready, onclick: check }, ready ? 'Controleren' : 'Beoordeel beide'))));
 }
 
 function viewSetup() {
@@ -209,18 +450,23 @@ function viewSetup() {
   const sel = new Set((p.sel || avail.map(c => c.n)).filter(n => avail.some(c => c.n === n)));
   const pond = pondByChapter();
   const due = dueByChapter();
+  const seen = seenByChapter();
   const dueTotal = store.dueIds().length;
   const saveSel = () => { store.setPrefs({ sel: [...sel] }); render(); };
 
   const selCount = [...sel].reduce((s, n) => s + (chapters.find(c => c.n === n)?.count || 0), 0);
   const selPond = [...sel].reduce((s, n) => s + (pond[n] || 0), 0);
   const selDue = [...sel].reduce((s, n) => s + (due[n] || 0), 0);
+  const selSeen = [...sel].reduce((s, n) => s + (seen[n] || 0), 0);
   const exam = p.mode === 'exam';
-  const poolSize = exam ? selCount : p.onlyPond ? selPond : p.onlyDue ? selDue : selCount;
+  const poolSize = exam ? selCount : p.onlySeen ? selSeen : p.onlyPond ? selPond : p.onlyDue ? selDue : selCount;
   const examN = Math.min(p.examCount, selCount);
 
   const resume = S && h('div', { class: 'notice' },
-    h('p', {}, S.mode === 'exam' ? `Je hebt een examen bezig (vraag ${S.idx + 1} van ${S.ids.length}).` : `Je hebt een oefenronde bezig (vraag ${S.idx + 1} van ${S.ids.length}).`),
+    h('p', {}, S.mode === 'exam' ? `Je hebt een examen bezig (vraag ${S.idx + 1} van ${S.ids.length}).` : (() => {
+      const done = S.ids.filter(i => S.answers[i]), known = done.every(i => quiz.QMAP.get(i)), good = done.filter(i => S.answers[i] === quiz.QMAP.get(i)?.answer).length;
+      return `Je hebt een oefenronde gepauzeerd: ${done.length} van ${S.ids.length} vragen gedaan${done.length && known ? `, ${good} goed` : ''}. Hervatten gaat verder bij vraag ${S.idx + 1}.`;
+    })()),
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: () => setView('session') }, 'Hervatten'),
       h('button', { class: 'danger', onclick: async () => {
@@ -229,6 +475,8 @@ function viewSetup() {
         }
       } }, 'Weggooien')));
 
+  const steady = {};
+  for (const [id, r] of Object.entries(store.allRecords())) if (r.a > 0 && store.boxOf(r) >= STEVIG) { const c = quiz.chapterOf(id); if (c != null) steady[c] = (steady[c] || 0) + 1; }
   const chapRows = chapters.map(c => {
     const disabled = c.count === 0;
     const pc = pond[c.n] || 0;
@@ -236,8 +484,9 @@ function viewSetup() {
       h('input', { type: 'checkbox', checked: !disabled && sel.has(c.n), disabled, onchange: e => { e.target.checked ? sel.add(c.n) : sel.delete(c.n); saveSel(); } }),
       h('span', { class: 't' }, h('b', {}, `H${c.n}`), ' · ', c.title),
       disabled ? h('span', { class: 'badge' }, 'nog geen vragen')
-        : [(due[c.n] || 0) > 0 && h('span', { class: 'badge blue', title: 'Nu te herhalen' }, `${due[c.n]} herhalen`),
-          pc > 0 && h('span', { class: 'badge red', title: 'In de foutenvijver' }, `${pc} fout`), h('span', { class: 'badge' }, `${c.count} vragen`)]);
+        : h('span', { class: 'badges' }, [(due[c.n] || 0) > 0 && h('span', { class: 'badge blue', title: 'Nu te herhalen' }, `${due[c.n]} herhalen`),
+          pc > 0 && h('span', { class: 'badge red', title: 'In de foutenvijver' }, `${pc} fout`),
+          h('span', { class: 'badge green', title: 'Stevige vragen: box 3 of hoger in het herhaalschema' }, `${steady[c.n] || 0}/${c.count} stevig`), h('span', { class: 'badge' }, `${c.count} vragen`)]));
   });
 
   return h('div', {},
@@ -249,6 +498,7 @@ function viewSetup() {
     h('h1', {}, 'Oefenen voor het F-examen'),
     goalCard(),
     findCard(),
+    flaggedCard(),
     h('p', { class: 'muted' }, 'Kies de onderdelen, de modus en start. Je voortgang wordt in deze browser bewaard; via “Synchroniseren” neem je hem mee naar een ander apparaat.'),
 
     h('section', { class: 'card' },
@@ -278,16 +528,23 @@ function viewSetup() {
               h('span', { class: 'muted small' }, '(naar rato van het aantal vragen per hoofdstuk, zoals een echt examen alle stof raakt; de officiële verdeling is niet bekend, dit is een benadering)'))))
         : h('div', { style: 'margin-top:1rem' },
           h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: p.onlyPond, onchange: e => { store.setPrefs({ onlyPond: e.target.checked, ...(e.target.checked ? { onlyDue: false } : {}) }); render(); } }),
+            h('input', { type: 'checkbox', checked: p.onlySeen, onchange: e => { store.setPrefs({ onlySeen: e.target.checked, ...(e.target.checked ? { onlyPond: false, onlyDue: false } : {}) }); render(); } }),
+            h('span', { class: 't' }, 'Alleen vragen die ik al behandeld heb ', h('span', { class: 'muted small' }, '(alles wat je al eens beantwoord hebt, goed of fout)')),
+            h('span', { class: `badge${selSeen ? ' blue' : ''}` }, `${selSeen} behandeld`)),
+          h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: p.onlyPond, onchange: e => { store.setPrefs({ onlyPond: e.target.checked, ...(e.target.checked ? { onlyDue: false, onlySeen: false } : {}) }); render(); } }),
             h('span', { class: 't' }, 'Alleen eerder foute vragen oefenen'),
             h('span', { class: `badge${selPond ? ' red' : ''}` }, `${selPond} in foutenvijver`)),
           h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: p.onlyDue, onchange: e => { store.setPrefs({ onlyDue: e.target.checked, ...(e.target.checked ? { onlyPond: false } : {}) }); render(); } }),
+            h('input', { type: 'checkbox', checked: p.onlyDue, onchange: e => { store.setPrefs({ onlyDue: e.target.checked, ...(e.target.checked ? { onlyPond: false, onlySeen: false } : {}) }); render(); } }),
             h('span', { class: 't' }, 'Alleen vragen die nu herhaald moeten worden'),
             h('span', { class: `badge${selDue ? ' blue' : ''}` }, `${selDue} aan de beurt`)),
           h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: p.smart, onchange: e => { store.setPrefs({ smart: e.target.checked }); render(); } }),
-            h('span', { class: 't' }, 'Slimme volgorde ', h('span', { class: 'muted small' }, '(eerst foutenvijver, dan herhaling, dan nieuwe vragen, dan de rest)'))))),
+            h('input', { type: 'checkbox', checked: p.smart && !p.chrono, onchange: e => { store.setPrefs({ smart: e.target.checked, ...(e.target.checked ? { chrono: false } : {}) }); render(); } }),
+            h('span', { class: 't' }, 'Slimme volgorde ', h('span', { class: 'muted small' }, '(eerst foutenvijver, dan herhaling, dan nieuwe vragen, dan de rest)'))),
+          h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: !!p.chrono, onchange: e => { store.setPrefs({ chrono: e.target.checked, ...(e.target.checked ? { smart: false } : {}) }); render(); } }),
+            h('span', { class: 't' }, 'Op volgorde van de vragenbank ', h('span', { class: 'muted small' }, '(hoofdstuk voor hoofdstuk, vraag 1, 2, 3… zoals in de pdf)'))))),
 
     h('section', { class: 'card' },
       h('h2', {}, '3. Weergave'),
@@ -299,7 +556,7 @@ function viewSetup() {
       h('button', { class: 'primary', style: 'min-width:12rem', disabled: poolSize === 0, onclick: startSession },
         exam ? `Examen starten (${examN} vragen)` : `Oefenen starten (${poolSize} vragen)`),
       poolSize === 0 && h('span', { class: 'muted small' },
-        sel.size === 0 ? 'Kies minstens één onderdeel.' : p.onlyDue ? 'Niets te herhalen in deze selectie. Goed bezig! 🎉' : 'Geen vragen in deze selectie – de foutenvijver is leeg.')));
+        sel.size === 0 ? 'Kies minstens één onderdeel.' : p.onlySeen ? 'Je hebt in deze selectie nog geen vragen behandeld.' : p.onlyDue ? 'Niets te herhalen in deze selectie. Goed bezig! 🎉' : 'Geen vragen in deze selectie – de foutenvijver is leeg.')));
 }
 
 async function startSession() {
@@ -308,11 +565,12 @@ async function startSession() {
   try {
     await ensureTheory(nums);
     let pool = await quiz.loadChapters(nums);
-    if (p.mode === 'practice' && p.onlyPond) pool = pool.filter(q => store.isPond(q.id));
+    if (p.mode === 'practice' && p.onlySeen) { const sn = new Set(store.seenIds()); pool = pool.filter(q => sn.has(q.id)); }
+    else if (p.mode === 'practice' && p.onlyPond) pool = pool.filter(q => store.isPond(q.id));
     else if (p.mode === 'practice' && p.onlyDue) { const due = new Set(store.dueIds()); pool = pool.filter(q => due.has(q.id)); }
     if (!pool.length) { toast('Geen vragen in deze selectie.'); return; }
-    const ids = p.mode === 'exam' ? quiz.examQuestions(pool, p.examCount, p.examSpread) : quiz.practiceOrder(pool, p.smart);
-    S = { mode: p.mode, ids, idx: 0, answers: {}, start: Date.now(), dur: p.examMinutes * 60000, chapters: nums };
+    const ids = p.mode === 'exam' ? quiz.examQuestions(pool, p.examCount, p.examSpread) : quiz.practiceOrder(pool, p.smart && !p.chrono, p.chrono);
+    S = { mode: p.mode, sid: store.uid(), ids, idx: 0, answers: {}, start: Date.now(), dur: p.examMinutes * 60000, chapters: nums };
     saveSession();
     setView('session');
   } catch (e) {
@@ -350,7 +608,10 @@ function viewPractice() {
       h('span', { class: 'qmeta' }, `${S.label ? S.label + ' · ' : ''}Vraag ${S.idx + 1} van ${S.ids.length} · H${q.chapter} · opgave ${q.chapter}-${q.number}`),
       formulaBtn(q.chapter),
       store.isPond(id) && !answered && h('span', { class: 'badge red' }, 'Uit foutenvijver'),
-      h('button', { class: 'ghost small', onclick: stopPractice }, 'Stoppen')),
+      h('button', { class: 'ghost small', title: 'De ronde blijft bewaard; je gaat later verder waar je bent gebleven', onclick: pausePractice }, '⏸ Pauzeren'),
+      h('button', { class: 'ghost small', title: 'De ronde afsluiten en het resultaat zien', onclick: stopPractice }, 'Afronden')),
+    originLine(q),
+    !answered && h('p', { class: 'muted small qstatus' }, vraagStatus(id)),
     h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': S.ids.length, 'aria-valuenow': S.idx + (answered ? 1 : 0) },
       h('i', { style: `width:${pct(S.idx + (answered ? 1 : 0), S.ids.length)}%` })),
     h('div', { class: 'card', style: 'margin-top:1rem' },
@@ -362,6 +623,7 @@ function viewPractice() {
         correct ? '✅ Goed!' : `❌ Fout — het juiste antwoord is ${q.answer}.`,
         S.wasPond && S.wasPond[id] && correct ? ' Deze vraag is uit de foutenvijver gehaald 🎉' : '',
         !correct ? ' Toegevoegd aan de foutenvijver.' : ''),
+      answered && S.was && S.was[id] && h('p', { class: 'muted small qstatus' }, statusAfter(id, S.was[id], correct)),
       answered && explanation(q, !correct),
       answered && theoryLinks(q, !correct),
       answered && q.source && h('p', { class: 'muted small', style: 'margin:.8rem 0 0' }, 'Eerder voorgekomen: ' + q.source),
@@ -373,8 +635,11 @@ function answerPractice(q, optId) {
   const ok = optId === q.answer;
   S.wasPond = S.wasPond || {};
   S.wasPond[q.id] = store.isPond(q.id);
+  S.was = S.was || {};
+  { const r0 = store.record(q.id); S.was[q.id] = { box: r0 ? store.boxOf(r0) : 0 }; }
   S.answers[q.id] = optId;
-  store.recordAnswer(q.id, ok, 'practice');
+  if (!S.sid) S.sid = store.uid();
+  store.recordAnswer(q.id, ok, 'practice', S.sid);
   saveSession();
   render();
 }
@@ -387,16 +652,28 @@ function nextPractice() {
   window.scrollTo(0, 0);
 }
 
+/** Pauzeren: de ronde (en je plek erin) blijft bewaard; onder Oefenen kun je hervatten. Antwoorden zijn al opgeslagen. */
+function pausePractice() {
+  saveSession();
+  toast('Ronde gepauzeerd. Je kunt hem onder Oefenen hervatten.');
+  setView('setup');
+}
+
 async function stopPractice() {
-  const n = Object.keys(S.answers).length;
+  const n = Object.keys(S.answers).length, left = S.ids.length - n;
   if (n === 0) { S = null; store.clearSession(); setView('setup'); return; }
+  if (left > 0 && !await confirmDlg({
+    title: 'Ronde afronden?',
+    body: h('div', {}, h('p', {}, `Je hebt ${n} van de ${S.ids.length} vragen beantwoord. Die zijn al opgeslagen in je voortgang.`),
+      h('p', {}, `De overige ${left} vragen van deze ronde vervallen. Wil je er later mee verder? Kies dan ‘Pauzeren’.`)),
+    ok: 'Afronden' })) return;
   finishPractice();
 }
 
 function finishPractice() {
   const answered = S.ids.filter(id => S.answers[id]);
   const correct = answered.filter(id => S.answers[id] === quiz.QMAP.get(id).answer).length;
-  RESULT = { mode: 'practice', total: S.ids.length, answered: answered.length, correct };
+  RESULT = { mode: 'practice', total: S.ids.length, answered: answered.length, correct, from: S.from || null };
   S = null; store.clearSession();
   setView('result');
 }
@@ -433,6 +710,7 @@ function viewExam() {
   return h('div', {},
     h('div', { class: 'qhead' },
       h('span', { class: 'qmeta' }, `Examen · vraag ${S.idx + 1} van ${n} · ${answeredCount} beantwoord`),
+      flagBtn(id),
       h('div', { class: 'row' }, timer,
         h('button', { class: 'primary', onclick: submitExam }, 'Inleveren'))),
     h('div', { class: 'progress' }, h('i', { style: `width:${pct(answeredCount, n)}%` })),
@@ -453,9 +731,15 @@ function viewExam() {
 
 async function submitExam() {
   const open = S.ids.filter(i => !S.answers[i]).length;
+  if (open === S.ids.length) {   // niets beantwoord: geen uitslag, niets opslaan
+    if (await confirmDlg({ title: 'Examen afbreken?', body: 'Je hebt nog geen vraag beantwoord. Als je afbreekt, wordt er niets opgeslagen: geen uitslag en geen invloed op je statistieken.', ok: 'Afbreken', cancel: 'Verder gaan', danger: true })) {
+      clearInterval(timerInt); S = null; store.clearSession(); toast('Examen afgebroken, er is niets opgeslagen.'); setView('setup');
+    }
+    return;
+  }
   const ok = await confirmDlg({
     title: 'Examen inleveren?',
-    body: open ? `Je hebt nog ${open} onbeantwoorde ${open === 1 ? 'vraag' : 'vragen'}. Die tellen als fout.` : 'Alle vragen zijn beantwoord.',
+    body: open ? `Je hebt nog ${open} onbeantwoorde ${open === 1 ? 'vraag' : 'vragen'}. Die tellen als fout in je examenscore, maar niet in je statistieken per vraag.` : 'Alle vragen zijn beantwoord.',
     ok: 'Inleveren', cancel: 'Verder gaan',
   });
   if (ok) finishExam(false);
@@ -471,13 +755,14 @@ function finishExam() {
     const picked = S.answers[id] || null;
     const ok = picked === q.answer;
     if (ok) score++;
-    store.recordAnswer(id, ok, 'exam');
+    if (picked) store.recordAnswer(id, ok, 'exam', S.sid);   // onbeantwoord telt wel als fout in de score, maar niet in je statistieken
     return { id, picked, ok };
   });
   const need = quiz.passThreshold(total, store.getPrefs().passMark, 50);
   const secs = Math.min(Math.round((Date.now() - S.start) / 1000), Math.round(S.dur / 1000));
   const pass = score >= need;
-  store.addExam({ score, total, pass, secs, chapters: S.chapters });
+  const examId = store.addExam({ score, total, pass, secs, chapters: S.chapters });
+  if (S.sid) { store.linkExam(S.sid, examId); store.setReview(S.sid, details.map(d => [d.id, d.picked || ''])); }
   RESULT = { mode: 'exam', total, score, need, pass, secs, details };
   S = null; store.clearSession();
   setView('result');
@@ -489,20 +774,24 @@ function viewResult() {
   if (!r) return viewSetup();
   const back = h('button', { onclick: () => setView('setup') }, 'Terug naar start');
   const practiceWrong = () => {
-    store.setPrefs({ onlyPond: true, onlyDue: false, mode: 'practice' });
+    if (r.from) { startSectionPractice(r.from.ch, r.from.sec, r.from.back, true); return; }
+    store.setPrefs({ onlyPond: true, onlyDue: false, onlySeen: false, mode: 'practice' });
     startSession();
   };
 
   if (r.mode === 'practice') {
     const p = pct(r.correct, r.answered);
-    const pondN = store.pondIds().length;
+    const pondN = r.from ? (theory.getTheory(r.from.ch).qBySec.get(r.from.sec) || []).filter(id => store.isPond(id)).length : store.pondIds().length;
     return h('div', {},
       h('div', { class: 'card verdict' },
         h('div', { class: 'muted' }, 'Oefenronde afgerond'),
         h('div', { class: 'big' }, `${r.correct} / ${r.answered}`),
         h('p', { class: 'score' }, r.answered ? `${p}% goed` : 'Geen vragen beantwoord'),
-        h('p', { class: 'muted' }, pondN ? `Er staan nog ${pondN} vragen in je foutenvijver.` : 'Je foutenvijver is leeg. 🎉')),
-      h('div', { class: 'row' }, back,
+        h('p', { class: 'muted' }, pondN ? (r.from ? `Er staan nog ${pondN} foute vragen van deze paragraaf in je foutenvijver.` : `Er staan nog ${pondN} vragen in je foutenvijver.`) : (r.from ? 'Geen foute vragen meer in deze paragraaf. 🎉' : 'Je foutenvijver is leeg. 🎉'))),
+      h('div', { class: 'row' },
+        r.from && h('button', { class: 'primary', onclick: () => openTheory(r.from.ch, r.from.sec, r.from.back) }, '← Terug naar de paragraaf'),
+        r.from && h('button', { onclick: () => setView(r.from.back === 'theory' ? 'learn' : r.from.back) }, 'Terug naar Leren'),
+        !r.from && back,
         pondN > 0 && h('button', { class: 'primary', onclick: practiceWrong }, `Foute vragen oefenen (${pondN})`),
         h('button', { onclick: () => setView('stats') }, 'Bekijk voortgang')));
   }
@@ -530,7 +819,7 @@ function viewResult() {
     wrong.map(d => {
       const q = quiz.QMAP.get(d.id);
       return h('div', { class: 'card mistake' },
-        h('div', { class: 'qmeta' }, `H${q.chapter} · opgave ${q.chapter}-${q.number}`),
+        h('div', { class: 'qmeta' }, `📝 Examenvraag · H${q.chapter} · opgave ${q.chapter}-${q.number}`, ' ', flagBtn(q.id)),
         h('p', { class: 'stem' }, q.question),
         figures(q),
         original(q),
@@ -539,6 +828,88 @@ function viewResult() {
         explanation(q, false),
         theoryLinks(q, true));
     }));
+}
+
+let REVIEW = null;
+/** Nakijken van een eerder examen of oefenronde: alle vragen met jouw antwoord en het goede antwoord. */
+function viewReview() {
+  const ses = REVIEW && store.getSession(REVIEW.sid);
+  if (!ses) return viewStats();
+  const known = !!ses.rv;   // bij oudere rondes is niet bewaard welk antwoord je koos, alleen of het goed of fout was
+  const items = (known ? ses.rv.map(([id, picked]) => ({ id, picked, ok: !!quiz.QMAP.get(id) && picked === quiz.QMAP.get(id).answer }))
+    : ses.a.map(([id, c]) => ({ id, ok: !!c }))).filter(d => quiz.QMAP.get(d.id));
+  const nOk = items.filter(d => d.ok).length;
+  const f = REVIEW.f;
+  const seg = (k, label) => h('button', { class: 'chip' + (f === k ? ' on' : ''), onclick: () => { REVIEW.f = k; render(); } }, label);
+  const shown = items.filter(d => f === 'all' || (f === 'bad' ? !d.ok : d.ok));
+  return h('div', {},
+    h('div', { class: 'row', style: 'margin-bottom:.6rem' }, h('button', { onclick: () => setView('stats') }, '← Terug')),
+    h('h1', {}, ses.mode === 'exam' ? 'Examen nakijken' : 'Oefenronde nakijken'),
+    h('p', { class: 'muted' }, `${fmtDate(ses.t)} · ${nOk} van ${items.length} goed (${pct(nOk, items.length)}%)` + (ses.exam ? ` · ${ses.exam.pass ? 'geslaagd' : 'gezakt'}` : '')),
+    !known && h('p', { class: 'muted small' }, 'Van deze ronde is alleen bewaard of je antwoord goed of fout was, niet welk antwoord je koos. Bij nieuwe examens zie je ook je gekozen antwoord.'),
+    h('div', { class: 'row', style: 'gap:.4rem;margin:.6rem 0;flex-wrap:wrap' }, seg('all', `Alles (${items.length})`), seg('bad', `Fout (${items.length - nOk})`), seg('good', `Goed (${nOk})`)),
+    shown.map((d, i) => {
+      const q = quiz.QMAP.get(d.id);
+      return h('div', { class: 'card reviewq ' + (d.ok ? 'ok' : 'bad') },
+        h('div', { class: 'qmeta' }, `${d.ok ? '✅' : '❌'} ${i + 1}. H${q.chapter} · opgave ${q.chapter}-${q.number}`, ' ', flagBtn(q.id)),
+        h('p', { class: 'stem' }, q.question),
+        figures(q),
+        h('div', {}, q.options.map(o => h('div', { class: 'ropt' + (o.id === q.answer ? ' right' : o.id === d.picked ? ' wrong' : '') },
+          `${o.id}. ${o.text}`, o.id === q.answer ? ' ✓' : o.id === d.picked ? ' ✗ (jouw antwoord)' : ''))),
+        known && !d.picked && h('p', { class: 'yours small' }, 'Niet beantwoord'),
+        !d.ok && explanation(q, false),
+        theoryLinks(q, !d.ok));
+    }));
+}
+
+let histAll = false;
+async function deleteHistoryUI(it) {
+  const wat = it.mode === 'exam' ? 'examen' : 'oefenronde';
+  const body = it.legacy
+    ? `Dit examen (${fmtDate(it.t)}, ${it.ok}/${it.n}) komt uit de tijd vóór de geschiedenis. Het verdwijnt uit je lijst en de vragen die erbij hoorden tellen niet meer mee. Omdat precies bijhouden toen nog niet kon, wordt het ingeschat: vragen die je daarna opnieuw hebt geoefend kunnen een antwoord te veel houden. Dit kan niet ongedaan worden gemaakt.`
+    : `Deze ${wat} van ${fmtDate(it.t)} (${it.ok} van ${it.n} goed) verdwijnt uit je geschiedenis. De ${it.n} antwoorden tellen niet meer mee in je percentages, je foutenvijver en je herhaalschema. Dit kan niet ongedaan worden gemaakt.`;
+  if (!await confirmDlg({ title: `${it.mode === 'exam' ? 'Dit' : 'Deze'} ${wat} verwijderen?`, body, ok: 'Verwijderen', danger: true })) return;
+  const n = it.legacy ? store.undoExam(it.id) : store.deleteSession(it.id);
+  toast(`Verwijderd (${n} ${n === 1 ? 'vraag' : 'vragen'} aangepast).`);
+  render();
+}
+
+/** Hoofdstukken als kort label: 'Alle hoofdstukken', 'H3–H5, H8'. */
+function chLabel(nums) {
+  const u = [...new Set(nums || [])].filter(n => n != null && !Number.isNaN(n)).sort((a, b) => a - b);
+  if (!u.length) return '';
+  const all = chapters.filter(c => c.count).map(c => c.n);
+  if (all.length > 1 && all.length === u.length && all.every((n, i) => n === u[i])) return 'Alle hoofdstukken';
+  const out = []; let i = 0;
+  while (i < u.length) { let j = i; while (j + 1 < u.length && u[j + 1] === u[j] + 1) j++; out.push(j - i >= 2 ? `H${u[i]}–H${u[j]}` : u.slice(i, j + 1).map(n => 'H' + n).join(', ')); i = j + 1; }
+  return out.join(', ');
+}
+/** Hoofdstukken van een examen: uit het examen zelf, anders uit de vragen van de gekoppelde ronde. */
+function examChapters(e) {
+  if (e.chapters && e.chapters.length) return e.chapters;
+  const sess = store.getHistory().find(x => x.kind === 'session' && x.exam && x.exam.id === e.id);
+  return sess ? histChapters(sess.id) : [];
+}
+function histChapters(sid) {
+  const ss = store.getSession(sid);
+  return ss ? [...new Set(ss.a.map(([id]) => quiz.chapterOf(id)))] : [];
+}
+
+function historyCard() {
+  const all = store.getHistory();
+  if (!all.length) return null;
+  const list = histAll ? all : all.slice(0, 8);
+  return h('section', { class: 'card' },
+    h('h2', {}, 'Geschiedenis'),
+    h('p', { class: 'muted small', style: 'margin:.2rem 0 .6rem' }, 'Elke oefenronde en elk examen. Per ongeluk iets gedaan? Verwijder het hier, dan telt het niet meer mee in je voortgang.'),
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Wanneer'), h('th', {}, 'Soort'), h('th', {}, 'Hoofdstukken'), h('th', {}, 'Goed'), h('th', {}, ''))),
+      h('tbody', {}, list.map(it => h('tr', {},
+        h('td', {}, fmtDate(it.t)),
+        h('td', {}, it.mode === 'exam' ? (it.exam ? `📝 Examen · ${it.exam.pass ? 'geslaagd' : 'gezakt'}` : '📝 Examen') : '📖 Oefenen'),
+        h('td', { class: 'small' }, chLabel(it.kind === 'session' ? (it.exam && it.exam.chapters && it.exam.chapters.length ? it.exam.chapters : histChapters(it.id)) : examChapters(it.exam)) || '–'),
+        h('td', {}, `${it.ok}/${it.n}` + (it.n ? ` (${pct(it.ok, it.n)}%)` : '')),
+        h('td', {}, it.kind === 'session' && h('button', { class: 'ghost small', onclick: () => { REVIEW = { sid: it.id, f: 'all' }; setView('review'); } }, 'Bekijken'), ' ', h('button', { class: 'ghost small', 'aria-label': `Verwijder de ${it.mode === 'exam' ? 'examen' : 'oefenronde'} van ${fmtDate(it.t)}`, onclick: () => deleteHistoryUI(it) }, 'Verwijderen')))))),
+    all.length > 8 && h('p', { style: 'margin:.6rem 0 0' }, h('button', { class: 'ghost small', onclick: () => { histAll = !histAll; render(); } }, histAll ? 'Minder tonen' : `Alles tonen (${all.length})`)));
 }
 
 // ---------------------------------------------------------------- VOORTGANG
@@ -556,48 +927,117 @@ function chapterStats() {
   return out;
 }
 
+
+// ---------------------------------------------------------------- voortgang: verwachte examenscore
+let snapT = 0;
+function estimateNow() {
+  const p = store.getPrefs();
+  return progress.estimate(chapters.filter(c => c.count > 0).map(c => ({ n: c.n, count: c.count })), store.allRecords(), quiz.chapterOf, { n: p.examCount, need: p.passMark });
+}
+/** Legt (hooguit eens per dag per waarde) de verwachte score vast voor de trendgrafiek. */
+function snapTrend() {
+  if (!chapters.length) return;
+  const e = estimateNow();
+  if (e.seen > 0) store.recordTrend(e.p * 1000);
+}
+const fmtPassP = x => (x < 0.01 ? '< 1%' : x > 0.99 ? '> 99%' : Math.round(x * 100) + '%');
+function estimateCard(e) {
+  const exams = store.getExams().filter(x => x.total > 0 && Number.isFinite(x.score)).slice(0, 3);
+  const avgExam = exams.length ? Math.round(exams.reduce((a, x) => a + x.score / x.total * e.n, 0) / exams.length * 10) / 10 : null;
+  const ok = e.expected >= e.need;
+  return h('section', { class: 'card est' },
+    h('div', { class: 'row between' }, h('h2', { style: 'margin:0' }, 'Verwachte examenscore'), h('span', { class: 'badge' }, 'indicatie')),
+    e.seen === 0
+      ? h('p', { class: 'muted' }, `Je hebt nog geen vragen beantwoord. Zonder kennis zou je door te gokken ongeveer ${Math.round(e.n * progress.GUESS)} van ${e.n} halen. Zodra je gaat oefenen verschijnt hier je verwachte score.`)
+      : [
+        h('div', { class: 'est-main' },
+          h('div', {}, h('span', { class: 'est-n pct ' + (ok ? 'good' : e.expected >= e.need - 5 ? 'mid' : 'bad') }, `≈ ${Math.round(e.expected)}`), h('span', { class: 'muted' }, ` van ${e.n}`),
+            h('div', { class: 'small muted' }, `waarschijnlijk tussen ${e.lo} en ${e.hi} (slagen vanaf ${e.need})`)),
+          h('div', {}, h('span', { class: 'est-n pct ' + pctClass(e.passP * 100) }, fmtPassP(e.passP)), h('div', { class: 'small muted' }, 'kans op slagen als je nu examen doet'))),
+        e.seen < 60 && h('p', { class: 'small notice', style: 'margin:.6rem 0 0' }, `Je hebt pas ${e.seen} verschillende vragen gezien (van ${e.total}). Dit is dus een grove schatting; hij wordt betrouwbaarder naarmate je meer vragen doet.`),
+        avgExam != null && h('p', { class: 'small muted', style: 'margin:.6rem 0 0' }, `Echte proefexamens (laatste ${exams.length}): gemiddeld ${avgExam} van ${e.n}. Dat is de eerlijkste meting; wijkt die sterk af van de schatting, vertrouw dan het proefexamen.`)],
+    h('details', { class: 'small', style: 'margin-top:.6rem' }, h('summary', {}, 'Hoe wordt dit berekend?'),
+      h('p', { class: 'muted' }, `Voor elke vraag uit de vragenbank schatten we de kans dat je hem nu goed hebt. Een vraag die je nog nooit hebt gezien telt als gokken (${Math.round(progress.GUESS * 100)}%). Eén keer goed geeft maar ${Math.round(progress.P_BOX[1] * 100)}%, want dat kan toeval of kortetermijngeheugen zijn. Pas als je een vraag over meerdere dagen steeds goed hebt (hogere box in het slimme herhaalschema) loopt de kans op naar ${Math.round(progress.P_BOX[5] * 100)}%. Is een herhaling te laat, dan zakt de kans weer een stukje terug. Het gemiddelde over alle ${e.total} vragen × ${e.n} examenvragen is de verwachte score; de bandbreedte (80%) en de slagingskans volgen uit de kans op toeval bij ${e.n} willekeurige vragen. De percentages per box zijn een inschatting, geen meting.`)));
+}
+/** Lijn: verwachte score per dag (vanaf nu bijgehouden). Stippen: echte proefexamens. Streeplijn: slaagdrempel. */
+function trendCard() {
+  const tr = Object.entries(store.trend()).map(([k, v]) => ({ k, t: new Date(k + 'T12:00:00').getTime(), y: v[0] / 10 })).filter(x => !isNaN(x.t)).sort((a, b) => a.t - b.t);
+  const exs = store.getExams().filter(e => e.total > 0 && Number.isFinite(e.score)).map(e => ({ t: e.t, y: e.score / e.total * 100, pass: e.pass, label: `${fmtDate(e.t)}: ${e.score}/${e.total}` })).sort((a, b) => a.t - b.t);
+  const need = store.getPrefs().passMark / store.getPrefs().examCount * 100;
+  const card = body => h('section', { class: 'card' }, h('h2', {}, 'Verloop'), body);
+  if (!tr.length && !exs.length) return card(h('p', { class: 'muted' }, 'Zodra je gaat oefenen zie je hier hoe je verwachte examenscore zich ontwikkelt. De lijn wordt vanaf nu elke dag bijgehouden.'));
+  const day = 86400000, now = Date.now();
+  const t0 = Math.min(...[...tr, ...exs].map(x => x.t), now - 13 * day), t1 = now;
+  const W = 640, H = 220, L = 38, R = 12, T = 12, B = 26, pw = W - L - R, ph = H - T - B;
+  const X = t => L + (t1 === t0 ? pw : (t - t0) / (t1 - t0) * pw), Y = v => T + ph - Math.max(0, Math.min(100, v)) / 100 * ph;
+  const grid = [0, 25, 50, 75, 100].map(v => `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" style="stroke:var(--border)"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end" style="fill:var(--muted);font-size:11px">${v}%</text>`).join('');
+  const pass = `<line x1="${L}" x2="${W - R}" y1="${Y(need)}" y2="${Y(need)}" style="stroke:var(--amber)" stroke-dasharray="5 4"/><text x="${W - R}" y="${Y(need) - 4}" text-anchor="end" style="fill:var(--amber);font-size:11px">slagen ${Math.round(need)}%</text>`;
+  const ticks = 4, xl = Array.from({ length: ticks + 1 }, (_, i) => { const t = t0 + (t1 - t0) * i / ticks, d = new Date(t); return `<text x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === ticks ? 'end' : 'middle'}" style="fill:var(--muted);font-size:11px">${d.getDate()}/${d.getMonth() + 1}</text>`; }).join('');
+  const line = tr.length > 1 ? `<polyline fill="none" style="stroke:var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${tr.map(x => `${X(x.t).toFixed(1)},${Y(x.y).toFixed(1)}`).join(' ')}"/>` : '';
+  const dots = tr.map(x => `<circle cx="${X(x.t).toFixed(1)}" cy="${Y(x.y).toFixed(1)}" r="3.5" style="fill:var(--accent)"><title>${fmtDate(x.t)}: verwacht ${Math.round(x.y)}%</title></circle>`).join('');
+  const ex = exs.map(x => `<rect x="${(X(x.t) - 5).toFixed(1)}" y="${(Y(x.y) - 5).toFixed(1)}" width="10" height="10" transform="rotate(45 ${X(x.t).toFixed(1)} ${Y(x.y).toFixed(1)})" style="fill:var(${x.pass ? '--green' : '--red'});stroke:var(--bg)" stroke-width="1.5"><title>Proefexamen ${x.label}</title></rect>`).join('');
+  const box = h('div', { class: 'trend' });
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Verloop van je verwachte examenscore en proefexamens" style="width:100%;height:auto;display:block">${grid}${pass}${xl}${line}${dots}${ex}</svg>`;
+  return card([box,
+    h('div', { class: 'legend', style: 'margin-top:.4rem' },
+      h('span', {}, h('i', { style: 'background:var(--accent)' }), 'verwachte score (per dag)'),
+      h('span', {}, h('i', { style: 'background:var(--green);transform:rotate(45deg)' }), 'geslaagd proefexamen'),
+      h('span', {}, h('i', { style: 'background:var(--red);transform:rotate(45deg)' }), 'gezakt proefexamen')),
+    tr.length < 3 && h('p', { class: 'small muted', style: 'margin:.5rem 0 0' }, 'De lijn wordt vanaf nu bijgehouden (één meting per dag); over een paar dagen zie je het verloop.')]);
+}
+
 function viewStats() {
+  snapTrend();
+  const est = estimateNow();
   const t = store.totals();
   const cs = chapterStats();
   const withQ = chapters.filter(c => c.count > 0);
-  const weak = withQ.map(c => ({ c, s: cs[c.n] })).filter(x => x.s && x.s.a >= 5)
-    .sort((x, y) => pct(x.s.ok, x.s.a) - pct(y.s.ok, y.s.a))[0];
+  // Kopgetal = 'laatst goed': van de vragen die je gezien hebt, bij hoeveel was je laatste antwoord goed. Dat kan wél naar 100%;
+  // het percentage over álle pogingen (ook de fouten uit de leerfase) blijft als kleinere regel staan.
+  const known = (s) => (s && s.seen ? pct(s.mastered, s.seen) : 0);
+  const recs = Object.values(store.allRecords()).filter(r => r.a > 0);
+  const seenAll = recs.length, mastAll = recs.filter(r => r.l).length;
+  const weak = withQ.map(c => ({ c, s: cs[c.n] })).filter(x => x.s && x.s.seen >= 5)
+    .sort((x, y) => known(x.s) - known(y.s))[0];
   const exams = store.getExams().slice(0, 10);
+  const gain = withQ.map(c => { const ec = est.byCh[c.n]; return ec && est.total ? { c, pts: est.n * (c.count / est.total) * Math.max(0, progress.P_BOX[5] - ec.p) } : null; }).filter(Boolean).sort((a, b) => b.pts - a.pts)[0];
 
   return h('div', {},
     h('h1', {}, 'Voortgang'),
+    estimateCard(est),
+    trendCard(),
     goalCard(),
     heatmapCard(),
     h('div', { class: 'cards' },
       h('div', { class: 'stat' }, h('div', { class: 'n' }, String(t.a)), h('div', { class: 'k' }, 'vragen beantwoord')),
-      h('div', { class: 'stat' }, h('div', { class: 'n pct ' + (t.a ? pctClass(pct(t.ok, t.a)) : '') }, t.a ? pct(t.ok, t.a) + '%' : '–'), h('div', { class: 'k' }, 'goed (algemeen)')),
+      h('div', { class: 'stat', title: 'Van de vragen die je gezien hebt: bij hoeveel was je laatste antwoord goed.' }, h('div', { class: 'n pct ' + (seenAll ? pctClass(pct(mastAll, seenAll)) : '') }, seenAll ? pct(mastAll, seenAll) + '%' : '–'), h('div', { class: 'k' }, 'laatst goed (van gezien)'), t.a > 0 && h('div', { class: 'k small' }, `alle pogingen: ${pct(t.ok, t.a)}%`)),
       h('div', { class: 'stat' }, h('div', { class: 'n' }, String(t.pond)), h('div', { class: 'k' }, 'in foutenvijver')),
       h('div', { class: 'stat' }, h('div', { class: 'n' }, String(t.due)), h('div', { class: 'k' }, 'nu te herhalen')),
       h('div', { class: 'stat' }, h('div', { class: 'n' }, `${t.passed}/${t.exams}`), h('div', { class: 'k' }, 'examens geslaagd'))),
 
-    weak && pct(weak.s.ok, weak.s.a) < 70 && h('div', { class: 'notice' },
-      `Zwakste plek: H${weak.c.n} · ${weak.c.title} (${pct(weak.s.ok, weak.s.a)}% goed). Daar kun je het meest winnen.`),
+    gain && gain.pts >= 0.5 && h('div', { class: 'notice' },
+      `Meeste winst: H${gain.c.n} · ${gain.c.title}. Daar zit nu het meeste te halen: ongeveer ${gain.pts.toFixed(1)} extra punt${gain.pts >= 1.5 ? 'en' : ''} op een examen als je dat hoofdstuk beheerst.`),
 
     h('section', { class: 'card' },
       h('div', { class: 'row between' }, h('h2', {}, 'Per onderdeel'),
         h('div', { class: 'legend' },
-          h('span', {}, h('i', { style: 'background:var(--green)' }), 'beheerst (laatste antwoord goed)'),
+          h('span', {}, h('i', { style: 'background:var(--green)' }), 'stevig (meerdere keren goed, over dagen)'),
           h('span', {}, h('i', { style: 'background:rgba(77,163,255,.5)' }), 'gezien'))),
       withQ.map(c => {
         const s = cs[c.n] || { a: 0, ok: 0, seen: 0, mastered: 0, pond: 0 };
-        const sp = pct(s.ok, s.a);
+        const ec = est.byCh[c.n], ep = ec ? Math.round(ec.p * 100) : 0, st = ec ? ec.stable : 0;
         return h('div', { class: 'chap' },
           h('div', { class: 'row between' },
             h('b', {}, `H${c.n} · ${c.title}`),
-            s.a ? h('span', { class: 'pct ' + pctClass(sp) }, `${sp}% goed`) : h('span', { class: 'muted small' }, 'nog niet geoefend')),
-          h('div', { class: 'bar', role: 'img', 'aria-label': `${s.mastered} van ${c.count} vragen beheerst` },
+            s.seen ? h('span', { class: 'pct ' + pctClass(ep), title: 'Geschatte kans dat je een willekeurige vraag uit dit hoofdstuk nu goed hebt (ongeziene vragen tellen als gokken)' }, `${ep}% verwacht`) : h('span', { class: 'muted small' }, 'nog niet geoefend')),
+          h('div', { class: 'bar', role: 'img', 'aria-label': `${st} van ${c.count} vragen stevig, ${s.seen} gezien` },
             h('i', { class: 'seen', style: `width:${pct(s.seen, c.count)}%` }),
-            h('i', { class: 'mast', style: `width:${pct(s.mastered, c.count)}%` })),
+            h('i', { class: 'mast', style: `width:${pct(st, c.count)}%` })),
           c.theory && theory.getTheory(c.n) && h('details', { class: 'secs' }, h('summary', {}, 'Per paragraaf'), sectionRows(theory.getTheory(c.n), 'stats')),
           h('div', { class: 'row between small muted' },
-            h('span', {}, `Beheerst ${s.mastered}/${c.count} · gezien ${s.seen}/${c.count} · ${s.ok}/${s.a} goed`),
+            h('span', {}, `Stevig ${st}/${c.count} · gezien ${s.seen}/${c.count} · laatst goed ${s.mastered} · alle pogingen ${s.ok}/${s.a} goed`),
             s.pond > 0 && h('button', { class: 'linklike small', onclick: () => {
-              store.setPrefs({ sel: [c.n], onlyPond: true, onlyDue: false, mode: 'practice' }); startSession();
+              store.setPrefs({ sel: [c.n], onlyPond: true, onlyDue: false, onlySeen: false, mode: 'practice' }); startSession();
             } }, `Oefen ${s.pond} foute`)));
       }),
       chapters.some(c => c.count === 0) && h('p', { class: 'muted small', style: 'margin:.8rem 0 0' },
@@ -606,9 +1046,11 @@ function viewStats() {
     h('section', { class: 'card' },
       h('h2', {}, 'Laatste examens'),
       exams.length === 0 ? h('p', { class: 'muted' }, 'Nog geen examens gemaakt.') :
-        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Datum'), h('th', {}, 'Score'), h('th', {}, 'Uitslag'), h('th', {}, 'Tijd'))),
+        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Datum'), h('th', {}, 'Score'), h('th', {}, 'Uitslag'), h('th', {}, 'Tijd'), h('th', {}, 'Hoofdstukken'))),
           h('tbody', {}, exams.map(e => h('tr', {}, h('td', {}, fmtDate(e.t)), h('td', {}, `${e.score}/${e.total}`),
-            h('td', { class: e.pass ? 'correct' : 'yours' }, e.pass ? 'Geslaagd' : 'Gezakt'), h('td', {}, quiz.fmtTime(e.secs || 0))))))),
+            h('td', { class: e.pass ? 'correct' : 'yours' }, e.pass ? 'Geslaagd' : 'Gezakt'), h('td', {}, quiz.fmtTime(e.secs || 0)), h('td', { class: 'small' }, chLabel(examChapters(e)) || '–')))))),
+
+    historyCard(),
 
     h('section', { class: 'card' },
       h('h2', {}, 'Gegevens'),
@@ -681,6 +1123,9 @@ function viewSync() {
 
   return h('div', {},
     h('h1', {}, 'Meer manieren om voortgang mee te nemen'),
+    window.FlicApp && h('section', { class: 'card' }, h('h2', {}, 'Android-app'),
+      h('p', { class: 'muted small' }, `Je gebruikt de Android-app met de server ${window.FlicApp.server()}. Let op: de voortgang in de app staat los van die in je browser; log in met je account (tabblad Account) om ze samen te voegen.`),
+      h('button', { onclick: () => window.FlicApp.changeServer() }, 'Serveradres van de app wijzigen')),
     account.enabled() && !account.loggedIn() && h('div', { class: 'notice' }, 'Het makkelijkst: ', h('button', { class: 'linklike', onclick: () => setView('account') }, 'maak een account'), ' en log overal in met hetzelfde e-mailadres. Onderstaande opties werken ook zonder account.'),
     h('p', { class: 'muted' }, 'Kies wat het beste past. Gegevens worden altijd ', h('i', {}, 'samengevoegd'), ' (per vraag wint de nieuwste poging), dus je raakt niets kwijt als je op meerdere apparaten oefent.'),
 
@@ -957,7 +1402,8 @@ document.addEventListener('keydown', e => {
   const id = S.ids[S.idx], q = quiz.QMAP.get(id);
   const k = e.key.toLowerCase();
   const letter = { '1': 'A', '2': 'B', '3': 'C', '4': 'D', a: 'A', b: 'B', c: 'C', d: 'D' }[k];
-  if (letter && q.options.some(o => o.id === letter)) {
+  if (k === 'm') { store.toggleFlag(id); render(); e.preventDefault(); }
+  else if (letter && q.options.some(o => o.id === letter)) {
     if (S.mode === 'practice') answerPractice(q, letter);
     else { if (S.answers[id] === letter) delete S.answers[id]; else S.answers[id] = letter; saveSession(); render(); }
     e.preventDefault();
@@ -990,7 +1436,7 @@ function theoryLinks(q, emphasize) {
 function formulaBtn(chapter) {
   const th = theory.getTheory(chapter);
   if (!th || !(th.formulas || []).length) return null;
-  return h('button', { class: 'ghost small', onclick: () => showFormulas(chapter) }, 'Formules');
+  return h('button', { class: 'ghost small', onclick: () => showFormulas(chapter) }, chapter === 18 ? 'Naslag' : 'Formules');
 }
 
 function showFormulas(chapter) {
@@ -1005,13 +1451,14 @@ function showFormulas(chapter) {
   $dlg.showModal();
 }
 
-async function startSectionPractice(chapter, secId) {
+async function startSectionPractice(chapter, secId, back, onlyPond) {
   const th = theory.getTheory(chapter);
-  const ids = (th && th.qBySec.get(secId)) || [];
+  let ids = (th && th.qBySec.get(secId)) || [];
+  if (onlyPond) ids = ids.filter(id => store.isPond(id));
   if (!ids.length) { toast('Er zijn geen vragen aan deze paragraaf gekoppeld.'); return; }
   await quiz.loadChapter(chapter);
   const pool = ids.map(id => quiz.QMAP.get(id)).filter(Boolean);
-  S = { mode: 'practice', ids: quiz.practiceOrder(pool, true), idx: 0, answers: {}, start: Date.now(), dur: 0, chapters: [chapter], label: th.bySec.get(secId).title };
+  S = { mode: 'practice', sid: store.uid(), ids: quiz.practiceOrder(pool, true), idx: 0, answers: {}, start: Date.now(), dur: 0, chapters: [chapter], label: th.bySec.get(secId).title + (onlyPond ? ' · foute vragen' : ''), from: { ch: chapter, sec: secId, back: back || 'learn' } };
   saveSession();
   setView('session');
 }
@@ -1033,7 +1480,7 @@ function sectionRows(th, back) {
         st.total ? h('span', { class: 'muted small' }, ` · ${st.mastered}/${st.total} beheerst`) : null),
       h('span', { class: 'btns' },
         h('button', { class: 'ghost small', onclick: () => openTheory(th.chapter, s.id, back) }, 'Lees'),
-        st.total > 0 && h('button', { class: 'small', onclick: () => startSectionPractice(th.chapter, s.id) }, `Oefen ${st.total}`)));
+        st.total > 0 && h('button', { class: 'small', onclick: () => startSectionPractice(th.chapter, s.id, back) }, `Oefen ${st.total}`)));
   });
 }
 
@@ -1153,7 +1600,7 @@ function startCards(ch, all) {
   setView('cards');
 }
 function rateCard(knew) {
-  const c = K.queue[K.idx], key = cardKey(K.chapter, c);
+  const c = K.queue[K.idx], key = cardKey(c._ch || K.chapter, c);
   store.recordCard(key, knew);
   if (knew) K.knew++; else { K.missed++; if (!K.retried.has(c.id)) { K.retried.add(c.id); K.queue.push(c); } }
   K.idx++; K.flip = false;
@@ -1172,8 +1619,9 @@ function bindCardKeys() {
 function viewCards() {
   bindCardKeys();
   if (!K) return viewLearn();
-  const th = theory.getTheory(K.chapter);
-  const back = h('button', { class: 'ghost', onclick: () => { K = null; setView('learn'); } }, '← Leren');
+  const back = h('button', { class: 'ghost', onclick: () => { const f = K.found; K = null; setView(f ? 'setup' : 'learn'); } }, K.found ? '← Zoeken' : '← Leren');
+  if (K.found && K.idx >= K.queue.length)
+    return h('div', {}, back, h('h1', {}, 'Kaarten klaar'), h('section', { class: 'card' }, h('p', {}, `${K.knew}× “weet ik”, ${K.missed}× “nog niet”.`), h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { K = null; setView('setup'); } }, 'Terug naar zoeken'))));
   if (K.idx >= K.queue.length) {
     const cs = cardStats(K.chapter);
     return h('div', {}, back, h('h1', {}, 'Kaarten klaar'),
@@ -1185,8 +1633,8 @@ function viewCards() {
           h('button', { onclick: () => startCards(K.chapter, true) }, 'Alle kaarten oefenen'),
           h('button', { class: 'ghost', onclick: () => { K = null; setView('learn'); } }, 'Terug'))));
   }
-  const c = K.queue[K.idx];
-  const sec = th.sections.find(x => x.id === c.sec);
+  const c = K.queue[K.idx], cch = c._ch || K.chapter;
+  const sec = theory.getTheory(cch).sections.find(x => x.id === c.sec);
   return h('div', {}, back,
     h('div', { class: 'row between' }, h('b', {}, `Kaart ${K.idx + 1} van ${K.queue.length}`), sec && h('span', { class: 'badge' }, sec.title)),
     h('div', { class: 'bar', style: 'margin:.5rem 0' }, h('i', { class: 'seen', style: `width:${pct(K.idx, K.queue.length)}%` })),
@@ -1197,8 +1645,29 @@ function viewCards() {
     K.flip && h('div', { class: 'row rate' },
       h('button', { class: 'danger', onclick: () => rateCard(false) }, 'Nog niet'),
       h('button', { class: 'primary', onclick: () => rateCard(true) }, 'Weet ik')),
-    K.flip && sec && h('p', {}, h('button', { class: 'ghost small', onclick: () => openTheory(K.chapter, sec.id, 'cards') }, 'Lees de theorie hierover')),
+    K.flip && sec && h('p', {}, h('button', { class: 'ghost small', onclick: () => openTheory(cch, sec.id, 'cards') }, 'Lees de theorie hierover')),
     h('div', { class: 'small muted' }, `Vandaag: ${store.todayCount()} geoefend`));
+}
+
+// ---------------------------------------------------------------- cursusopgave (uit de theorie-pdf)
+function viewExercise() {
+  if (!X) return viewSetup();
+  const { ex, ch } = X, th = theory.getTheory(ch), img = p => h('img', { class: 'tpage', src: `${th.dir}/${p}.webp`, alt: `Opgave ${ch}-${ex.n}` });
+  const done = !!X.picked, ok = X.picked === ex.answer;
+  return h('div', {},
+    h('button', { class: 'ghost', onclick: () => { X = null; setView('setup'); } }, '← Zoeken'),
+    h('div', { class: 'row between' }, h('b', {}, `Cursusopgave ${ch}-${ex.n}`), h('span', { class: 'badge' }, 'uit de theorie-pdf, geen examenvraag')),
+    h('section', { class: 'card' },
+      h('div', { class: 'q' }, ex.q),
+      h('div', { class: 'tpages' }, (ex.pages || []).map(img)),
+      h('div', { class: 'opts' }, ex.options.map(o => {
+        let cls = 'opt';
+        if (done) cls += o.id === ex.answer ? ' right' : (o.id === X.picked ? ' wrong' : ' dim');
+        return h('button', { class: cls, disabled: done, onclick: () => { X.picked = o.id; render(); } }, h('span', { class: 'l' }, o.id), h('span', { class: 'tx' }, o.text));
+      })),
+      done && h('p', { class: ok ? 'status ok' : 'status err' }, ok ? 'Goed!' : `Fout. Het juiste antwoord is ${ex.answer}.`),
+      done && h('div', {}, h('h3', {}, 'Uitwerking'), h('div', { class: 'tpages' }, (ex.spages || []).map(img))),
+      h('p', { class: 'muted small' }, 'Deze opgave telt niet mee voor je voortgang.')));
 }
 
 // ---------------------------------------------------------------- formule-spel
@@ -1231,7 +1700,7 @@ async function openFormulaGame(ch) {
 function fgStart() {
   const th = theory.getTheory(FG.chapter);
   const pool = fgPool(FG.chapter);
-  Object.assign(FG, { stage: 'play', pool, all: th.drill, n: 0, hearts: FG.lives ? 3 : null, score: 0, combo: 0, bestCombo: 0, ok: 0, helped: 0, missed: new Map(), recent: [], cur: null, picked: null });
+  Object.assign(FG, { hasF: th.drill.some(it => it.f), stage: 'play', pool, all: th.drill, n: 0, hearts: FG.lives ? 3 : null, score: 0, combo: 0, bestCombo: 0, ok: 0, helped: 0, missed: new Map(), recent: [], cur: null, picked: null });
   fgNext();
   render();
 }
@@ -1246,12 +1715,14 @@ function fgNext() {
   FG.recent = [item.id, ...FG.recent].slice(0, 2);
   const has = k => FG.pool.filter(it => it[k] && (!Array.isArray(it[k]) || it[k].length)), hasAll = k => FG.all.filter(it => it[k] && (!Array.isArray(it[k]) || it[k].length));
   const choose = list => { const r = pickOf(list.filter(it => !FG.recent.includes(it.id)).concat(list.length < 3 ? list : [])) || list[0]; FG.recent = [r.id, ...FG.recent].slice(0, 3); return r; };
-  if (FG.mode === 'units' || (FG.mode === 'mix' && Math.random() < 0.12)) FG.cur = drill.unitQuestion();
+  const has0 = { rewrite: hasAll('rewrite'), calc: hasAll('gen'), pick: FG.all.filter(it => it.f).length >= 4 ? hasAll('gen').filter(it => it.f) : [], build: FG.all.filter(drill.buildable) };
+  if (has0[FG.mode] && !has0[FG.mode].length) FG.mode = 'mix';
+  if (FG.mode === 'units' || (FG.mode === 'mix' && FG.hasF && Math.random() < 0.12)) FG.cur = drill.unitQuestion();
   else if (FG.mode === 'rewrite') { const l = has('rewrite'); FG.cur = drill.makeQuestion(choose(l.length ? l : hasAll('rewrite')), FG.all, 'rewrite'); }
   else if (FG.mode === 'calc') { const l = has('gen'); FG.cur = drill.makeQuestion(choose(l.length ? l : hasAll('gen')), FG.all, 'calc'); }
   else if (FG.mode === 'pick') { const l = has('gen').filter(it => it.f); FG.cur = drill.makeQuestion(choose(l.length ? l : hasAll('gen').filter(it => it.f)), FG.all, 'pick'); }
   else if (FG.mode === 'build') { const l = FG.pool.filter(drill.buildable); FG.cur = drill.makeBuild(choose(l.length ? l : FG.all.filter(drill.buildable)), FG.all); }
-  else if (FG.mode === 'know') FG.cur = drill.makeQuestion(item, FG.all, ['name', 'where', 'cloze']);
+  else if (FG.mode === 'know') FG.cur = drill.makeQuestion(item, FG.all, ['name', 'where', 'cloze', 'fact']);
   else FG.cur = drill.makeQuestion(item, FG.all);
   FG.picked = null;
 }
@@ -1353,11 +1824,17 @@ function viewFGame() {
       ['rewrite', '🔁 Omwerken', 'Een formule omschrijven naar een andere grootheid. Hier lopen veel cursisten op vast.', 'P = U² / R  →  U = ?'],
       ['units', '📏 Eenheden omrekenen', 'Omrekenen tussen mA, A, µA, kΩ, MΩ enzovoort. Dit gaat niet over een bepaald hoofdstuk.', '4,7 kΩ = ? Ω'],
     ];
+    const hasF = th.drill.some(it => it.f), has = k => th.drill.some(it => it[k] && (!Array.isArray(it[k]) || it[k].length));
+    const okMode = { pick: () => th.drill.filter(it => it.f).length >= 4 && th.drill.some(it => it.gen && it.f), build: () => th.drill.some(drill.buildable), calc: () => has('gen'), rewrite: () => has('rewrite'), units: () => hasF };
+    for (let i = modes.length - 1; i >= 0; i--) if (okMode[modes[i][0]] && !okMode[modes[i][0]]()) modes.splice(i, 1);
+    const hasFacts = has('pairs');
+    if (hasFacts) { const k = modes.find(m => m[0] === 'know'); if (k) { k[2] = 'Alleen herkennen, invullen en feiten: zonder rekenen. Goed om de stof en waar ze bij hoort te leren.'; } }
+    if (!modes.some(m => m[0] === FG.mode)) FG.mode = 'mix';
     const cur = modes.find(m => m[0] === FG.mode);
-    return h('div', {}, back, h('h1', {}, `Formule-spel · H${ch}`),
+    return h('div', {}, back, h('h1', {}, `${hasF ? 'Formule-spel' : 'Feitenspel'} · H${ch}`),
       h('section', { class: 'card' },
         h('h2', {}, 'Wat is dit?'),
-        h('p', {}, 'Een spel van 10 vragen om de formules van dit hoofdstuk echt te onthouden, en te weten waar ze bij horen en hoe je ze gebruikt. Per goed antwoord krijg je 10 punten, met een bonus als je meerdere goede antwoorden achter elkaar hebt.'),
+        h('p', {}, 'Een spel van 10 vragen om de stof van dit hoofdstuk echt te onthouden, en te weten waar ze bij hoort. Per goed antwoord krijg je 10 punten, met een bonus als je meerdere goede antwoorden achter elkaar hebt.'),
         h('p', { class: 'muted small' }, '📋 Even twijfelen? Je kunt tijdens een vraag de formulelijst bekijken, maar dan levert een goed antwoord maar 5 punten op, zonder bonus. Je rekenmachine en kladblok (rechtsonder) mag je altijd gebruiken. Formules die je vaak fout hebt komen vaker terug, en elke ronde telt mee voor je reeks.')),
       h('section', { class: 'card' },
         h('h2', {}, '1. Wat wil je oefenen?'),
@@ -1375,7 +1852,7 @@ function viewFGame() {
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: FG.lives, onchange: e => { FG.lives = e.target.checked; render(); } }),
           h('span', { class: 't' }, h('b', {}, 'Spelen met 3 levens'), h('br'), h('span', { class: 'muted small' }, 'Bij drie fouten is de ronde afgelopen. Uit = rustig oefenen, altijd 10 vragen.')))),
       h('section', { class: 'card' },
-        h('p', {}, h('b', {}, cur[1]), ` · 10 vragen · ${FG.mode === 'units' ? 'alle voorvoegsels' : `${avail} van ${total} formules`} · ${FG.lives ? '3 levens' : 'zonder levens'}`,
+        h('p', {}, h('b', {}, cur[1]), ` · 10 vragen · ${FG.mode === 'units' ? 'alle voorvoegsels' : `${avail} van ${total} onderdelen`} · ${FG.lives ? '3 levens' : 'zonder levens'}`,
           fgBest(ch) ? ` · jouw record: ${fgBest(ch)} punten` : ''),
         h('div', { class: 'row' }, h('button', { class: 'primary', onclick: fgStart }, '🎮 Start'))));
   }
@@ -1444,15 +1921,16 @@ function viewFGame() {
       b ? tileUI : h('div', { class: 'opts', role: 'group', 'aria-label': 'Antwoordopties' }, opts),
       tipBox,
       !answered && !q.hints && h('p', { style: 'margin:.8rem 0 0' }, h('button', { class: 'ghost small', onclick: fgPeek },
-        q.type === 'units' ? '📋 Voorvoegsels bekijken (halve punten)' : '📋 Formulelijst bekijken (halve punten)'),
+        q.type === 'units' ? '📋 Voorvoegsels bekijken (halve punten)' : (FG.hasF ? '📋 Formulelijst bekijken (halve punten)' : '📋 Naslag bekijken (halve punten)')),
         q.peeked && h('span', { class: 'muted small' }, '  Hulp gebruikt: dit antwoord levert maximaal 5 punten op.')),
       answered && h('div', { class: 'banner ' + (ok ? 'ok' : 'no'), role: 'status' }, ok ? '✅ Goed!' : (b && b.tips >= 3 ? '🏳️ Dit is de uitwerking.' : '❌ Niet goed.'), ' ', q.explain,
         ok ? ` (+${q.points} punten${q.peeked || q.tips || (b && (b.tips || b.wrong)) ? ', met hulp' : ''})` : ''),
-      answered && h('p', { style: 'margin:.5rem 0 0' }, h('button', { class: 'ghost small', onclick: showFormulaOrPrefix }, q.type === 'units' ? '📋 Voorvoegsels' : '📋 Formulelijst')),
+      answered && h('p', { style: 'margin:.5rem 0 0' }, h('button', { class: 'ghost small', onclick: showFormulaOrPrefix }, q.type === 'units' ? '📋 Voorvoegsels' : (FG.hasF ? '📋 Formulelijst' : '📋 Naslag'))),
       answered && !ok && q.type !== 'units' && h('p', {}, h('button', { class: 'ghost small', onclick: () => openTheory(ch, q.item.sec, 'fgame') }, 'Lees de theorie hierover')),
       h('div', { class: 'actions' }, answered && next)));
 }
 
+const LEARN_OPEN = new Set();   // welke hoofdstukken je hebt uitgeklapt (blijft zo tot je de app sluit)
 function viewLearn() {
   const withT = chapters.filter(c => c.theory && theory.getTheory(c.n));
   const without = chapters.filter(c => c.count > 0 && !withT.includes(c));
@@ -1476,10 +1954,14 @@ function viewLearn() {
         h('div', { class: 'row' }, stepEl,
           (() => { const cs = cardStats(c.n); return cs.total > 0 && h('button', { onclick: () => cs.due ? startCards(c.n, false) : startCards(c.n, true) }, cs.due ? `Flashcards (${cs.due})` : 'Flashcards herhalen'); })(),
           formulaBtn(c.n),
-          (th.drill && th.drill.length > 0) && h('button', { onclick: () => openFormulaGame(c.n) }, '🎮 Formule-spel'),
+          stelBtn(c.n),
+          (th.drill && th.drill.length > 0) && h('button', { onclick: () => openFormulaGame(c.n) }, th.drill.some(it => it.f) ? '🎮 Formule-spel' : '🎮 Feitenspel'),
           step.type !== 'exam' && h('button', { class: 'ghost', onclick: () => startChapterExam(c.n) }, 'Hoofdstukexamen')),
-        h('details', { class: 'secs', open: true }, h('summary', {}, 'Alle paragrafen'), sectionRows(th, 'learn')));
+        h('details', { class: 'secs', open: LEARN_OPEN.has(c.n), ontoggle: e => { e.target.open ? LEARN_OPEN.add(c.n) : LEARN_OPEN.delete(c.n); } }, h('summary', {}, 'Alle paragrafen'), sectionRows(th, 'learn')));
     }),
+    without.filter(c => stelBtn(c.n)).map(c => h('section', { class: 'card' },
+      h('div', { class: 'row between' }, h('h2', { style: 'margin:0' }, `H${c.n} · ${c.title}`), h('span', { class: 'badge' }, 'nog geen theorie')),
+      h('div', { class: 'row', style: 'margin-top:.6rem' }, stelBtn(c.n), h('button', { class: 'ghost', onclick: () => startChapterExam(c.n) }, 'Hoofdstukexamen')))),
     without.length > 0 && h('p', { class: 'muted small' }, 'Nog geen theorie toegevoegd voor: ' + without.map(c => 'H' + c.n).join(', ') + '. Je kunt deze hoofdstukken wel gewoon oefenen. De theorie voeg je toe met tools/build_theory.py (zie README).'));
 }
 
@@ -1500,7 +1982,7 @@ function viewTheory() {
       next && h('button', { class: 'ghost', onclick: () => go(next.id) }, 'Volgende →')),
     h('div', { class: 'row' },
       h('button', { class: read ? '' : 'primary', onclick: toggle }, read ? '✓ Gelezen (klik om te wissen)' : 'Markeer als gelezen'),
-      st.total > 0 && h('button', { onclick: () => startSectionPractice(T.chapter, sec.id) }, `Oefen deze paragraaf (${st.total})`),
+      st.total > 0 && h('button', { onclick: () => startSectionPractice(T.chapter, sec.id, T.back) }, `Oefen deze paragraaf (${st.total})`),
       pos === 'top' && formulaBtn(T.chapter)));
   return h('div', {},
     h('div', { class: 'row between', style: 'margin-bottom:.4rem' },
@@ -1533,11 +2015,184 @@ async function handleHashImport() {
   await importShare(m[1]);
 }
 
+// ---------------------------------------------------------------- prestaties
+let achT = 0, achBusy = false;
+const achQueue = [];
+function achCtx() {
+  return ach.buildCtx({ chapters, chapterOf: quiz.chapterOf, theoryOf: theory.getTheory, expected: chapters.length ? estimateNow().expected : 0 });
+}
+function scheduleAch() { clearTimeout(achT); achT = setTimeout(checkAch, 900); }
+/** Controleert of er nieuwe prestaties zijn behaald. De eerste keer worden bestaande prestaties stilletjes vastgelegd. */
+function checkAch() {
+  if (!chapters.length) return;
+  if (view === 'session' && S && S.mode === 'exam') return;   // niet storen tijdens een examen
+  const list = ach.evaluate(achCtx());
+  const ac = store.achievements();
+  const fresh = list.filter(a => a.sat && ac[a.id] === undefined);
+  if (ac._ === undefined) {   // eerste keer: alles wat je al hebt gedaan telt mee, zonder feestje
+    store.grantAchievements(['_', ...fresh.map(a => a.id)], 0);
+    return;
+  }
+  if (!fresh.length) return;
+  store.grantAchievements(fresh.map(a => a.id));
+  announce(fresh);
+}
+/** Geeft een prestatie door (bijv. een gebeurtenis die niet uit je voortgang valt af te leiden). */
+function grantEvent(id) {
+  if (store.achievements()[id] !== undefined) return;
+  const a = ach.evaluate(achCtx()).find(x => x.id === id);
+  store.grantAchievements([id]);
+  if (a) announce([a]);
+}
+function announce(list) {
+  if (list.length > 3) achQueue.push({ many: list.length });
+  else list.forEach(a => achQueue.push(a));
+  showNextAch();
+}
+function showNextAch() {
+  if (achBusy || !achQueue.length) return;
+  achBusy = true;
+  const a = achQueue.shift();
+  const el = h('div', { class: 'ach-banner', role: 'status', onclick: () => { el.remove(); setView('ach'); } },
+    a.many
+      ? [h('span', { class: 'ach-ic' }, '🏆'), h('div', {}, h('b', {}, `${a.many} nieuwe prestaties!`), h('div', { class: 'small' }, 'Tik om ze te bekijken'))]
+      : [h('span', { class: 'ach-ic' }, a.icon), h('div', {}, h('div', { class: 'small' }, 'Prestatie behaald'), h('b', {}, a.name), h('div', { class: 'small' }, a.desc))]);
+  document.body.append(el);
+  requestAnimationFrame(() => el.classList.add('in'));
+  confetti(a.many || (a.tier || 0) >= 2 ? 3200 : 2000);
+  setTimeout(() => { el.classList.remove('in'); setTimeout(() => { el.remove(); achBusy = false; showNextAch(); }, 400); }, 4200);
+}
+
+let achFilter = 'all';
+function viewAch() {
+  const list = ach.evaluate(achCtx());
+  const done = list.filter(a => a.done).length, frac = done / list.length;
+  const rank = ach.rankFor(frac), nextRank = ach.RANKS.find(r => r[0] > frac);
+  const seg = (k, label) => h('button', { class: 'chip' + (achFilter === k ? ' on' : ''), onclick: () => { achFilter = k; render(); } }, label);
+  const fmtAt = t => (t ? new Date(t).toLocaleDateString('nl-NL', { day: 'numeric', month: 'short' }) : 'eerder behaald');
+  const card = a => h('div', { class: `ach-card tier${a.tier}` + (a.done ? ' done' : ' locked') },
+    h('span', { class: 'ach-ic' }, a.done ? a.icon : '🔒'),
+    h('div', { class: 'ach-t' }, h('b', {}, a.name), h('div', { class: 'small muted' }, a.desc),
+      a.done ? h('div', { class: 'small ach-when' }, '✓ ' + fmtAt(a.at))
+        : h('div', { class: 'ach-prog' }, h('div', { class: 'bar' }, h('i', { class: 'seen', style: `width:${Math.round(a.cur / a.target * 100)}%` })), h('span', { class: 'small muted' }, `${Math.floor(a.cur)} / ${a.target >= 99 && /hoofdstuk/.test(a.desc) ? 'alle' : a.target}`))));
+  return h('div', {},
+    h('h1', {}, 'Prestaties'),
+    h('section', { class: 'card ach-head' },
+      h('div', { class: 'row between' }, h('div', {}, h('div', { class: 'est-n' }, `🏆 ${done} / ${list.length}`), h('div', { class: 'muted' }, `Niveau: ${rank}`)),
+        nextRank && h('div', { class: 'small muted', style: 'text-align:right' }, `Volgend niveau (${nextRank[1]}) bij ${Math.ceil(nextRank[0] * list.length)} prestaties`)),
+      h('div', { class: 'bar', style: 'margin-top:.6rem' }, h('i', { class: 'mast', style: `width:${Math.round(frac * 100)}%` }))),
+    h('div', { class: 'row', style: 'gap:.4rem;margin:.6rem 0;flex-wrap:wrap' }, seg('all', 'Alles'), seg('done', 'Behaald'), seg('todo', 'Nog te behalen')),
+    ach.GROUPS.map(g => {
+      const items = list.filter(a => a.group === g && (achFilter === 'all' || (achFilter === 'done' ? a.done : !a.done)));
+      if (!items.length) return null;
+      const dn = list.filter(a => a.group === g && a.done).length, tot = list.filter(a => a.group === g).length;
+      return h('section', { class: 'card' }, h('h2', {}, `${g} `, h('span', { class: 'muted small' }, `${dn}/${tot}`)), h('div', { class: 'ach-grid' }, items.map(card)));
+    }),
+    h('p', { class: 'muted small' }, 'Prestaties worden berekend uit wat je al hebt gedaan, dus alles wat je eerder deed telt direct mee. Een behaalde prestatie blijft behaald.'));
+}
+
+// ---------------------------------------------------------------- leertimer
+const NO_STUDY_VIEWS = ['stats', 'account', 'sync', 'privacy', 'recovery'];
+const $study = document.getElementById('study');
+function paintStudy() {
+  if (!$study) return;
+  const st = study.current();
+  if (!st) { $study.textContent = '⏱'; $study.title = 'Leertimer starten'; $study.className = 'studychip idle'; return; }
+  const left = study.remaining();
+  $study.className = 'studychip' + (st.ended || left === 0 ? ' done' : study.isActiveNow() ? ' run' : ' pause');
+  $study.textContent = `${st.ended || left === 0 ? '✓' : study.isActiveNow() ? '⏱' : '⏸'} ${study.fmt(left)}`;
+  $study.title = study.isActiveNow() ? 'Leertimer loopt: tik voor opties' : 'Leertimer staat even stil (geen activiteit of niet in een leeronderdeel): tik voor opties';
+}
+function studyMoment() {   // mag de timer nu een scherm tonen zonder je te onderbreken?
+  if (view === 'session' && S) {
+    if (S.mode === 'exam') return false;
+    const id = S.ids[S.idx];
+    if (S.mode === 'practice' && id && !S.answers[id]) return false;
+  }
+  return !$dlg.open;
+}
+async function chooseStudy(first = false) {
+  const p = store.getPrefs();
+  return new Promise(resolve => {
+    let ask = p.askStudy;
+    const done = (min) => {
+      store.setPrefs({ askStudy: ask, ...(min ? { studyMin: min } : {}) });
+      if (min) { study.start(min, store.todayCount()); toast(`Timer gestart: ${min} minuten. Succes!`); }
+      paintStudy(); $dlg.close(); resolve(min);
+    };
+    const num = h('input', { type: 'number', min: 5, max: 180, step: 5, value: p.studyMin, 'aria-label': 'Aantal minuten', style: 'width:5rem' });
+    const box = h('input', { type: 'checkbox', checked: p.askStudy, onchange: e => { ask = e.target.checked; } });
+    $dlg.replaceChildren(
+      h('h2', {}, first ? 'Hoe lang wil je nu leren?' : 'Leertimer'),
+      h('p', { class: 'muted small' }, 'Kort en geconcentreerd leren werkt beter dan een lange sessie: na zo’n 20 à 30 minuten zakt je aandacht merkbaar, en vaker kort leren onthoud je beter dan één keer lang. De timer telt alleen de tijd dat je echt bezig bent.'),
+      h('div', { class: 'row', style: 'flex-wrap:wrap;gap:.5rem;margin:.6rem 0' },
+        study.PRESETS.map(m => h('button', { class: m === 25 ? 'primary' : '', onclick: () => done(m) }, m === 25 ? `${m} min (aanbevolen)` : `${m} min`)),
+        h('span', { class: 'row', style: 'gap:.3rem' }, num, 'min', h('button', { onclick: () => done(Math.max(5, Math.min(180, +num.value || 25))) }, 'Start'))),
+      h('label', { class: 'check small' }, box, ' Bij het openen van de app vragen'),
+      h('div', { class: 'actions' }, h('button', { onclick: () => done(0) }, first ? 'Zonder timer' : 'Sluiten')));
+    $dlg.addEventListener('close', () => resolve(0), { once: true });
+    $dlg.showModal();
+  });
+}
+async function studyOptions() {
+  const st = study.current();
+  if (!st) return chooseStudy(false);
+  const left = study.remaining();
+  const n = store.todayCount() - (st.q0 || 0);
+  const act = await new Promise(resolve => {
+    $dlg.replaceChildren(
+      h('h2', {}, 'Leertimer'),
+      h('p', {}, left > 0 ? `Nog ${study.fmt(left)} van ${Math.round(st.goal / 60)} minuten.` : 'Je doel is bereikt.'),
+      h('p', { class: 'muted small' }, `Actief geleerd: ${study.fmt(st.active)} · vragen beantwoord sinds de start: ${n}.`),
+      h('div', { class: 'actions', style: 'flex-wrap:wrap' },
+        h('button', { onclick: () => { resolve('more'); $dlg.close(); } }, '+ 10 min'),
+        h('button', { onclick: () => { resolve('new'); $dlg.close(); } }, 'Nieuwe timer'),
+        h('button', { class: 'danger', onclick: () => { resolve('stop'); $dlg.close(); } }, 'Stoppen'),
+        h('button', { class: 'primary', onclick: () => { resolve(''); $dlg.close(); } }, 'Verder')));
+    $dlg.addEventListener('close', () => resolve(''), { once: true });
+    $dlg.showModal();
+  });
+  if (act === 'more') study.extend(10);
+  else if (act === 'stop') study.stop();
+  else if (act === 'new') { study.stop(); await chooseStudy(true); }
+  paintStudy();
+}
+async function studyEnded() {
+  if (!studyMoment()) { const st = study.current(); if (st) st.ended = false; return; }   // probeer het straks opnieuw
+  const st = study.current(), n = store.todayCount() - (st.q0 || 0);
+  const ask = confirmDlg({
+    title: '🎉 Tijd is om!',
+    body: h('div', {}, h('p', {}, `Je hebt ${st.active < 60 ? 'minder dan een minuut' : Math.round(st.active / 60) + ' minuten'} actief geleerd${n > 0 ? ` en ${n} ${n === 1 ? 'vraag' : 'vragen'} beantwoord` : ''}. Goed gedaan.`),
+      h('p', { class: 'muted small' }, 'Neem nu 5 tot 10 minuten pauze: even bewegen en weg van het scherm. Pauzes helpen je om het geleerde vast te zetten.')),
+    ok: 'Nog 10 minuten', cancel: 'Klaar voor nu' });
+  confetti();   // het venster is al open, dus de confetti komt erboven
+  const more = await ask;
+  grantEvent('timer1');
+  if (more) study.extend(10);
+  else {
+    study.stop();
+    if (view === 'session' && S && S.mode === 'practice') pausePractice();
+  }
+  paintStudy();
+}
+function initStudy() {
+  study.init({
+    inLearning: () => !NO_STUDY_VIEWS.includes(view),
+    canInterrupt: studyMoment,
+    onEnd: studyEnded,
+    onTick: paintStudy,
+  });
+  if ($study) $study.addEventListener('click', studyOptions);
+  paintStudy();
+  if (!study.current() && store.getPrefs().askStudy && !(S && S.mode === 'exam')) setTimeout(() => { if (!$dlg.open) chooseStudy(true); }, 400);
+}
+
 async function init() {
   applyPrefs();
   $app.replaceChildren(h('p', { class: 'muted' }, 'Laden…'));
   try {
     chapters = await quiz.loadIndex();
+    store.onChange(() => { clearTimeout(snapT); snapT = setTimeout(snapTrend, 2000); scheduleAch(); });
   } catch (e) {
     $app.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Vragen niet gevonden'),
       h('p', {}, 'Het bestand data/index.json kon niet worden geladen. Draai je de app via een webserver (of GitHub Pages) en niet via file://?'),
@@ -1570,6 +2225,7 @@ async function init() {
   sync.startAutoSync();
   render();
   handleHashImport();
+  initStudy();
 }
 
 init();
