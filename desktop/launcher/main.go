@@ -11,7 +11,6 @@ package main
 
 import (
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -43,28 +42,22 @@ var siteFS embed.FS
 //go:embed assets
 var assetsFS embed.FS
 
-const version = "1.0"
+const version = "1.1"
+
+// quitCh: sluit het programma (via het icoontje bij de klok); lanInfo: adressen voor tablet/telefoon (voor het menu)
+var (
+	quitCh  = make(chan struct{})
+	lanInfo = make(chan string, 1)
+	dataDir string // map met de gegevens; de browser bewaart hier zijn eigen profiel
+)
 
 func main() {
 	port := flag.Int("port", 8090, "poort voor de website")
 	lan := flag.Bool("lan", false, "ook bereikbaar maken voor andere apparaten in je netwerk (tablet, telefoon)")
 	dataFlag := flag.String("data", "", "map voor de gegevens (standaard: F-licentie-data naast dit bestand)")
-	noBrowser := flag.Bool("no-browser", false, "de browser niet automatisch openen")
+	noBrowser := flag.Bool("no-browser", false, "het venster niet automatisch openen")
 	flag.Parse()
-
-	if err := run(*port, *lan, *dataFlag, *noBrowser); err != nil {
-		fmt.Println()
-		fmt.Println("FOUT:", err)
-		waitEnter()
-		os.Exit(1)
-	}
-}
-
-func waitEnter() {
-	if runtime.GOOS == "windows" {
-		fmt.Print("Druk op Enter om te sluiten…")
-		bufio.NewReader(os.Stdin).ReadString('\n')
-	}
+	platformMain(*port, func() error { return run(*port, *lan, *dataFlag, *noBrowser) })
 }
 
 func run(port int, lan bool, dataFlag string, noBrowser bool) error {
@@ -78,6 +71,7 @@ func run(port int, lan bool, dataFlag string, noBrowser bool) error {
 	if err != nil {
 		return err
 	}
+	dataDir = root
 	pbBin, err := unpack(root)
 	if err != nil {
 		return fmt.Errorf("uitpakken mislukt: %w", err)
@@ -160,6 +154,10 @@ func run(port int, lan bool, dataFlag string, noBrowser bool) error {
 	if lan {
 		for _, ip := range lanIPs() {
 			fmt.Printf("  Op je tablet/telefoon: http://%s:%d\n", ip, port)
+			select {
+			case lanInfo <- fmt.Sprintf("http://%s:%d", ip, port):
+			default:
+			}
 		}
 	}
 	fmt.Println("  Je gegevens staan in:", root)
@@ -174,6 +172,7 @@ func run(port int, lan bool, dataFlag string, noBrowser bool) error {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	select {
 	case <-sig:
+	case <-quitCh:
 	case err := <-exited:
 		return fmt.Errorf("de database is onverwacht gestopt (zie %s): %v", filepath.Join(root, "database.log"), err)
 	}
@@ -200,6 +199,9 @@ func dataRoot(flagVal string) (string, error) {
 		return try(flagVal)
 	}
 	exe, err := os.Executable()
+	if _, ierr := os.Stat(filepath.Join(filepath.Dir(exe), "unins000.exe")); ierr == nil {
+		err = errors.New("geinstalleerd: gegevens in %APPDATA%") // met de installer: gegevens buiten de programmamap, zodat updates ze niet raken
+	}
 	if err == nil {
 		if d, err := try(filepath.Join(filepath.Dir(exe), "F-licentie-data")); err == nil {
 			return d, nil

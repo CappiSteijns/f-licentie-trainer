@@ -21,6 +21,7 @@ CACHE=".cache"; mkdir -p $CACHE
 ZIP="$CACHE/pocketbase_${PB_VERSION}_${ARCH}.zip"
 [ -f "$ZIP" ] || curl -fsSL -o "$ZIP" "https://github.com/pocketbase/pocketbase/releases/download/v${PB_VERSION}/pocketbase_${PB_VERSION}_${ARCH}.zip"
 cp "$ZIP" $L/assets/pocketbase.zip
-(cd $L && GOOS=$GOOS GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "../$OUT" .)
+LD="-s -w"; [ "$TARGET" = windows ] && LD="-s -w -H windowsgui"   # Windows: geen zwart consolevenster
+(cd $L && go mod tidy && GOOS=$GOOS GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LD" -o "../$OUT" .)
 rm -rf $L/site $L/assets
 ls -la "$OUT"

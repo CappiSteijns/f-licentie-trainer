@@ -29,9 +29,40 @@ jobs:
           path: desktop/dist/F-licentie.exe
           compression-level: 0
           retention-days: 30
+  installer:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: F-licentie-exe
+          path: desktop/dist
+      - name: Inno Setup installeren
+        run: choco install innosetup -y --no-progress
+      - name: Installer bouwen
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=1.${{ github.run_number }}" desktop\installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F-licentie-setup
+          path: desktop/dist/F-licentie-setup.exe
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    needs: [build, installer]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
       - name: Publiceren onder Releases
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete desktop-latest --yes --cleanup-tag || true
-          gh release create desktop-latest desktop/dist/F-licentie.exe --target "$GITHUB_SHA" --title "F-licentie voor Windows (build ${{ github.run_number }})" --notes "Download F-licentie.exe, zet hem in een eigen map en dubbelklik. Je gegevens blijven bewaard in de map F-licentie-data. Build ${{ github.run_number }}, commit ${GITHUB_SHA::7}." --latest=false
+          gh release create desktop-latest out/F-licentie-setup.exe out/F-licentie.exe --target "$GITHUB_SHA" --title "F-licentie voor Windows (build ${{ github.run_number }})" --notes "Download F-licentie-setup.exe en dubbelklik om te installeren (met snelkoppeling). Liever zonder installeren: F-licentie.exe in een eigen map. Build ${{ github.run_number }}, commit ${GITHUB_SHA::7}." --latest=false
