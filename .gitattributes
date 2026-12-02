@@ -1,3 +1,2 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
-desktop/dist/*.exe filter=lfs diff=lfs merge=lfs -text

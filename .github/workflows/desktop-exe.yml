@@ -1,4 +1,4 @@
-# Bouwt F-licentie.exe (Windows) en zet hem via Git LFS in de map desktop/dist van deze branch.
+# Bouwt F-licentie.exe (Windows) en zet hem onder Releases (tag desktop-latest). Een release kan bestanden tot 2 GB aan; het .exe-bestand is ongeveer 175 MB.
 # Start vanzelf bij een push naar de branch 'desktop', of handmatig via Actions -> "Bouw F-licentie.exe" -> Run workflow.
 # Wil je de nieuwste site in het .exe-bestand? Voeg main samen in desktop (git merge main) en push.
 name: Bouw F-licentie.exe
@@ -6,7 +6,6 @@ name: Bouw F-licentie.exe
 on:
   push:
     branches: [desktop]
-    paths-ignore: ['desktop/dist/**']
   workflow_dispatch:
 
 permissions:
@@ -17,8 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          lfs: true
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
@@ -32,12 +29,9 @@ jobs:
           path: desktop/dist/F-licentie.exe
           compression-level: 0
           retention-days: 30
-      - name: In de branch zetten (Git LFS)
+      - name: Publiceren onder Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add -f desktop/dist/F-licentie.exe
-          if git diff --cached --quiet; then echo "Geen wijziging"; else
-            git commit -m "Bouw F-licentie.exe [skip ci]"
-            git push
-          fi
+          gh release delete desktop-latest --yes --cleanup-tag || true
+          gh release create desktop-latest desktop/dist/F-licentie.exe --target "$GITHUB_SHA" --title "F-licentie voor Windows (build ${{ github.run_number }})" --notes "Download F-licentie.exe, zet hem in een eigen map en dubbelklik. Je gegevens blijven bewaard in de map F-licentie-data. Build ${{ github.run_number }}, commit ${GITHUB_SHA::7}." --latest=false
