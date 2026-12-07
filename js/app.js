@@ -8,6 +8,7 @@ import * as drill from './drill.js';
 import * as progress from './progress.js';
 import * as study from './study.js';
 import { confetti } from './confetti.js';
+import { play as sfx } from './sfx.js';
 import * as ach from './achievements.js';
 import { CONTACT_EMAIL } from './config.js';
 
@@ -550,7 +551,10 @@ function viewSetup() {
       h('h2', {}, '3. Weergave'),
       h('label', { class: 'check' },
         h('input', { type: 'checkbox', checked: p.darkFigs, onchange: e => { store.setPrefs({ darkFigs: e.target.checked }); render(); } }),
-        h('span', { class: 't' }, 'Schema’s en figuren donker weergeven'))),
+        h('span', { class: 't' }, 'Schema’s en figuren donker weergeven')),
+      h('label', { class: 'check' },
+        h('input', { type: 'checkbox', checked: p.sound !== false, onchange: e => { store.setPrefs({ sound: e.target.checked }); if (e.target.checked) sfx(true); render(); } }),
+        h('span', { class: 't' }, 'Geluidjes bij goed en fout antwoord'))),
 
     h('div', { class: 'row' },
       h('button', { class: 'primary', style: 'min-width:12rem', disabled: poolSize === 0, onclick: startSession },
@@ -640,6 +644,7 @@ function answerPractice(q, optId) {
   S.answers[q.id] = optId;
   if (!S.sid) S.sid = store.uid();
   store.recordAnswer(q.id, ok, 'practice', S.sid);
+  sfx(ok);
   saveSession();
   render();
 }
@@ -1663,7 +1668,7 @@ function viewExercise() {
       h('div', { class: 'opts' }, ex.options.map(o => {
         let cls = 'opt';
         if (done) cls += o.id === ex.answer ? ' right' : (o.id === X.picked ? ' wrong' : ' dim');
-        return h('button', { class: cls, disabled: done, onclick: () => { X.picked = o.id; render(); } }, h('span', { class: 'l' }, o.id), h('span', { class: 'tx' }, o.text));
+        return h('button', { class: cls, disabled: done, onclick: () => { X.picked = o.id; sfx(o.id === ex.answer); render(); } }, h('span', { class: 'l' }, o.id), h('span', { class: 'tx' }, o.text));
       })),
       done && h('p', { class: ok ? 'status ok' : 'status err' }, ok ? 'Goed!' : `Fout. Het juiste antwoord is ${ex.answer}.`),
       done && h('div', {}, h('h3', {}, 'Uitwerking'), h('div', { class: 'tpages' }, (ex.spages || []).map(img))),
@@ -1740,7 +1745,7 @@ function showFormulaOrPrefix() {
 }
 function fgAnswer(i) {
   if (FG.picked != null) return;
-  const q = FG.cur, o = q.options[i]; FG.picked = i;
+  const q = FG.cur, o = q.options[i]; FG.picked = i; sfx(!!o.ok);
   const tp = q.tips || 0, helped = !!q.peeked || tp > 0;
   // Met hulp (formulelijst) goed: maar 5 punten, geen bonus, reeks blijft staan; telt voor het herhaalschema als "nog niet gekend".
   store.recordCard(fgKey(FG.chapter, q.item), o.ok && !helped);
@@ -1753,7 +1758,7 @@ function fgAnswer(i) {
 // ---- formule bouwen
 const fgAccepted = q => [q.item.f, ...(q.item.rewrite || []).map(r => r.a)].map(drill.formulaTokens).filter(Boolean);
 function fgBuildFinish(ok, giveUp) {
-  const q = FG.cur, b = q.build; FG.picked = 0; q.ok = ok; q.points = 0;
+  const q = FG.cur, b = q.build; FG.picked = 0; q.ok = ok; q.points = 0; if (!giveUp) sfx(ok);
   store.recordCard(fgKey(FG.chapter, q.item), ok && b.tips === 0 && b.wrong === 0);
   if (ok) {
     FG.ok++;

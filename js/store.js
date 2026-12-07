@@ -19,6 +19,7 @@ export const DEFAULT_PREFS = {
   darkFigs: true,    // figuren donker weergeven
   sel: null,         // geselecteerde hoofdstukken
   onlyPond: false,
+  sound: true,       // geluidjes bij goed/fout
   onlySeen: false,   // alleen vragen die je al eens beantwoord hebt
   onlyDue: false,    // alleen vragen die nu herhaald moeten worden
   examSpread: true,  // examen gespreid over de gekozen onderdelen
