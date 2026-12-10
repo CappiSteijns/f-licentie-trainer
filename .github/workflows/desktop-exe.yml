@@ -1,0 +1,68 @@
+# Bouwt F-licentie.exe (Windows) en zet hem onder Releases (tag desktop-latest). Een release kan bestanden tot 2 GB aan; het .exe-bestand is ongeveer 175 MB.
+# Start vanzelf bij een push naar de branch 'desktop', of handmatig via Actions -> "Bouw F-licentie.exe" -> Run workflow.
+# Wil je de nieuwste site in het .exe-bestand? Voeg main samen in desktop (git merge main) en push.
+name: Bouw F-licentie.exe
+
+on:
+  push:
+    branches: [desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+      - name: Bouwen
+        run: ./desktop/build.sh windows
+      - name: Als download bij deze run bewaren
+        uses: actions/upload-artifact@v4
+        with:
+          name: F-licentie-exe
+          path: desktop/dist/F-licentie.exe
+          compression-level: 0
+          retention-days: 30
+  installer:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: F-licentie-exe
+          path: desktop/dist
+      - name: Inno Setup installeren
+        run: choco install innosetup -y --no-progress
+      - name: Installer bouwen
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=1.${{ github.run_number }}" desktop\installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F-licentie-setup
+          path: desktop/dist/F-licentie-setup.exe
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    needs: [build, installer]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publiceren onder Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete desktop-latest --yes --cleanup-tag || true
+          gh release create desktop-latest out/F-licentie-setup.exe out/F-licentie.exe --target "$GITHUB_SHA" --title "F-licentie voor Windows (build ${{ github.run_number }})" --notes "Download F-licentie-setup.exe en dubbelklik om te installeren (met snelkoppeling). Liever zonder installeren: F-licentie.exe in een eigen map. Build ${{ github.run_number }}, commit ${GITHUB_SHA::7}." --latest=false
